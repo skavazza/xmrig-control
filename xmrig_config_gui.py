@@ -214,6 +214,7 @@ class XMRigConfigGUI:
         self.loaded_config = {}
         self.saved_snapshot = None
         self.proc = None
+        self.proc_background = False
         self.api_online = False
         self.local_hr = None
         self.settings = self.load_settings()
@@ -349,9 +350,8 @@ class XMRigConfigGUI:
             ("adv_frame", "  🔧  Avançado  ", self.setup_advanced_tab),
             ("preview_frame", "  📄  Config JSON  ", self.setup_preview_tab),
         ]
-        if not IS_WINDOWS:
-            # No Windows o XMRig abre no próprio console; no Linux a saída aparece aqui
-            tabs.insert(2, ("log_frame", "  📜  Log  ", self.setup_log_tab))
+        # Saída do XMRig quando ele roda em segundo plano (sempre no Linux; opcional no Windows)
+        tabs.insert(2, ("log_frame", "  📜  Log  ", self.setup_log_tab))
         for attr, title, builder in tabs:
             frame = ttk.Frame(self.notebook, padding=(12, 6, 12, 12))
             setattr(self, attr, frame)
@@ -390,6 +390,10 @@ class XMRigConfigGUI:
         self.run_btn = ttk.Button(bar, text="▶  Iniciar XMRig", style="Accent.TButton", command=self.run_xmrig)
         self.run_btn.pack(side=tk.RIGHT, padx=6)
         self.stop_btn.state(["disabled"])
+        self.background_var = tk.BooleanVar(value=bool(self.settings.get("background", False)))
+        if IS_WINDOWS:
+            ttk.Checkbutton(bar, text="Em segundo plano (sem janela)", variable=self.background_var,
+                            command=self.save_settings).pack(side=tk.RIGHT, padx=(0, 10))
 
     def build_status_bar(self):
         bar = tk.Frame(self.root, bg=C["surface"])
@@ -637,8 +641,13 @@ class XMRigConfigGUI:
                 "\n\nDica: rode o benchmark para achar o melhor número de threads aqui.")
             self.set_status("Ajustado para este computador", "ok")
 
+    def run_background(self):
+        """No Linux o GUI sempre roda o XMRig em segundo plano; no Windows é opcional."""
+        return (not IS_WINDOWS) or self.background_var.get()
+
     def save_settings(self):
         self.settings["threads"] = self.force_threads_var.get()
+        self.settings["background"] = bool(self.background_var.get())
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
                 json.dump(self.settings, fh, indent=4)
@@ -890,31 +899,40 @@ class XMRigConfigGUI:
             args.append(f"--threads={threads}")
         self.save_settings()
 
+        background = self.run_background()
+        self.proc_background = background
         try:
-            if IS_WINDOWS:
-                # Abre no próprio console do Windows
+            if not background:
+                # Windows: abre no próprio console
                 self.proc = subprocess.Popen(args, cwd=os.path.dirname(exe),
                                              creationflags=subprocess.CREATE_NEW_CONSOLE)
             else:
-                # Linux: roda em segundo plano e a saída vai para xmrig.log (aba Log)
+                # Segundo plano: sem janela, e a saída vai para xmrig.log (aba Log)
                 open(LOG_FILE, "w").close()
                 args += ["--no-color", f"--log-file={LOG_FILE}"]
-                self.proc = subprocess.Popen(args, cwd=os.path.dirname(exe), start_new_session=True,
-                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                             stderr=subprocess.DEVNULL)
+                quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if IS_WINDOWS:
+                    self.proc = subprocess.Popen(args, cwd=os.path.dirname(exe),
+                                                 creationflags=subprocess.CREATE_NO_WINDOW, **quiet)
+                else:
+                    self.proc = subprocess.Popen(args, cwd=os.path.dirname(exe), start_new_session=True, **quiet)
         except OSError as e:
             messagebox.showerror("Erro ao iniciar", str(e))
             return
 
         self.set_header_state("● Iniciando…", C["warn"])
-        self.set_status(f"XMRig iniciado (PID {self.proc.pid})", "ok")
+        where = "em segundo plano, saída na aba Log" if background else "no console"
+        self.set_status(f"XMRig iniciado {where} (PID {self.proc.pid})", "ok")
         self._refresh_buttons()
         if self.api_enabled_var.get():
             self.notebook.select(self.monitor_frame)
             self.root.after(1500, self.start_monitor)
+        elif background:
+            self.notebook.select(self.log_frame)
 
     def stop_xmrig(self):
         if self.xmrig_running():
+            self._stopping = True  # o código de saída de um processo encerrado não é erro
             self.proc.terminate()
             self.set_status("Encerrando o XMRig…", "info")
             return
@@ -937,7 +955,11 @@ class XMRigConfigGUI:
             code = self.proc.poll()
             if code is not None:
                 self.proc = None
-                self.set_status(f"XMRig encerrou (código {code})", "warn" if code else "info")
+                if getattr(self, "_stopping", False):
+                    self.set_status("XMRig parado", "info")
+                else:
+                    self.set_status(f"XMRig encerrou (código {code})", "warn" if code else "info")
+                self._stopping = False
                 if not self.api_online:
                     self.set_header_state("● Parado", C["muted"])
                     self.hdr_hashrate.configure(text="")
@@ -957,7 +979,13 @@ class XMRigConfigGUI:
             if ans and not self.save_config():
                 return
         if self.xmrig_running():
-            ans = messagebox.askyesnocancel("Sair", "O XMRig ainda está rodando.\nEncerrá-lo também?")
+            hidden = self.proc_background
+            ans = messagebox.askyesnocancel(
+                "Sair",
+                "O XMRig ainda está rodando" + (" em segundo plano, sem janela" if hidden else "") + ".\n"
+                "Encerrá-lo também?" +
+                ("\n\nSe escolher Não, ele continua minerando escondido. Para pará-lo depois, "
+                 "abra o XMRig Control e clique em Parar." if hidden else ""))
             if ans is None:
                 return
             if ans:
@@ -1190,9 +1218,10 @@ class XMRigConfigGUI:
         f = self.log_frame
         bar = ttk.Frame(f)
         bar.pack(fill=tk.X, pady=(10, 6))
-        ttk.Label(bar, text=f"Saída do XMRig iniciado por aqui ({os.path.basename(LOG_FILE)}). "
-                            "Para o MSR mod, inicie pelo terminal com: sudo ./start.sh",
-                  style="Muted.TLabel").pack(side=tk.LEFT)
+        hint = ("Saída do XMRig iniciado em segundo plano (marque a opção ao lado do botão Iniciar)."
+                if IS_WINDOWS else
+                "Saída do XMRig iniciado por aqui. Para o MSR mod, inicie pelo terminal com: sudo ./start.sh")
+        ttk.Label(bar, text=f"{hint}  [{os.path.basename(LOG_FILE)}]", style="Muted.TLabel").pack(side=tk.LEFT)
         self.log_autoscroll = tk.BooleanVar(value=True)
         ttk.Checkbutton(bar, text="Rolar automaticamente", variable=self.log_autoscroll).pack(side=tk.RIGHT)
 
