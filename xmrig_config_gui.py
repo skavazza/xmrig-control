@@ -12,7 +12,10 @@ import re
 import subprocess
 import threading
 import traceback
+import time
+import urllib.parse
 import urllib.request
+import webbrowser
 from collections import deque
 
 import tkinter as tk
@@ -28,6 +31,14 @@ LOG_FILE = os.path.join(BASE_DIR, "xmrig.log")  # Linux: saída do XMRig iniciad
 SETTINGS_FILE = os.path.join(BASE_DIR, "xmrig_control.json")  # preferências do GUI (fora do config do XMRig)
 DEFAULT_API_PORT = 18088
 CHART_SAMPLES = 150  # pontos no gráfico (150 x 2s = 5 min)
+
+# Aba Ganhos: API pública da supportxmr (nodejs-pool) e cotação via CoinGecko
+POOL_API = "https://supportxmr.com/api"
+POOL_SITE = "https://supportxmr.com/"
+PRICE_API = "https://api.coingecko.com/api/v3/simple/price?ids=monero&vs_currencies=brl,usd"
+ATOMIC = 1e12            # 1 XMR = 10^12 piconeros
+EARN_REFRESH_S = 60      # atualização automática da aba Ganhos
+HTTP_UA = "xmrig-control"
 
 C = {
     "bg": "#1e1e1e",
@@ -102,6 +113,49 @@ def fmt_hashrate(h):
     return f"{h:.1f} H/s"
 
 
+def fmt_xmr(v):
+    if v is None:
+        return "--"
+    return f"{v:.8f}".rstrip("0").rstrip(".") if v else "0"
+
+
+def fmt_money(v, symbol="R$"):
+    if v is None:
+        return "--"
+    if 0 < abs(v) < 0.01:
+        return f"< {symbol} 0,01"
+    s = f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{symbol} {s}"
+
+
+def fmt_ago(ts):
+    """ts em segundos ou milissegundos desde a época."""
+    if not ts:
+        return "--"
+    if ts > 1e12:
+        ts /= 1000
+    secs = max(0, int(time.time() - ts))
+    if secs < 60:
+        return f"há {secs}s"
+    if secs < 3600:
+        return f"há {secs // 60} min"
+    if secs < 86400:
+        return f"há {secs // 3600} h"
+    return f"há {secs // 86400} d"
+
+
+def fmt_days(days):
+    if days is None:
+        return "--"
+    if days < 1:
+        return f"~{max(1, round(days * 24))} h"
+    if days < 60:
+        return f"~{days:.0f} dias"
+    if days < 730:
+        return f"~{days / 30:.0f} meses"
+    return f"~{days / 365:.1f} anos".replace(".", ",")
+
+
 def fmt_duration(secs):
     if not secs:
         return "--"
@@ -161,6 +215,7 @@ class XMRigConfigGUI:
         self.saved_snapshot = None
         self.proc = None
         self.api_online = False
+        self.local_hr = None
         self.settings = self.load_settings()
 
         self.root.title("XMRig Control")
@@ -269,6 +324,8 @@ class XMRigConfigGUI:
         s.configure("Vertical.TScrollbar", background=C["surface2"], troughcolor=C["bg"],
                     bordercolor=C["bg"], arrowcolor=C["fg"], lightcolor=C["surface2"], darkcolor=C["surface2"])
         s.configure("TSeparator", background=C["border"])
+        s.configure("Earn.Horizontal.TProgressbar", troughcolor=C["surface2"], background=C["accent"],
+                    bordercolor=C["border"], lightcolor=C["accent"], darkcolor=C["accent"], thickness=14)
 
     # ------------------------------------------------------------------
     # Estrutura
@@ -285,6 +342,7 @@ class XMRigConfigGUI:
 
         tabs = [
             ("monitor_frame", "  📈  Monitor  ", self.setup_monitor_tab),
+            ("earn_frame", "  💰  Ganhos  ", self.setup_earnings_tab),
             ("pool_frame", "  🌐  Pool  ", self.setup_pool_tab),
             ("cpu_frame", "  ⚙️  CPU  ", self.setup_cpu_tab),
             ("net_frame", "  🔌  Rede  ", self.setup_network_tab),
@@ -293,7 +351,7 @@ class XMRigConfigGUI:
         ]
         if not IS_WINDOWS:
             # No Windows o XMRig abre no próprio console; no Linux a saída aparece aqui
-            tabs.insert(1, ("log_frame", "  📜  Log  ", self.setup_log_tab))
+            tabs.insert(2, ("log_frame", "  📜  Log  ", self.setup_log_tab))
         for attr, title, builder in tabs:
             frame = ttk.Frame(self.notebook, padding=(12, 6, 12, 12))
             setattr(self, attr, frame)
@@ -503,8 +561,11 @@ class XMRigConfigGUI:
         self.preview_text.pack(fill=tk.BOTH, expand=True, padx=(1, 0), pady=1)
 
     def _on_tab_changed(self, _event=None):
-        if self.notebook.select() == str(self.preview_frame):
+        current = self.notebook.select()
+        if current == str(self.preview_frame):
             self.refresh_preview()
+        elif current == str(self.earn_frame) and time.time() - self._earn_last > EARN_REFRESH_S:
+            self.refresh_earnings()
 
     def _on_pool_selected(self, _event=None):
         tls = KNOWN_POOLS.get(self.pool_url.get())
@@ -905,6 +966,224 @@ class XMRigConfigGUI:
         self.root.destroy()
 
     # ------------------------------------------------------------------
+    # Ganhos: saldo, pagamentos e estimativas pela API pública da supportxmr
+    # ------------------------------------------------------------------
+    def setup_earnings_tab(self):
+        f = self.earn_frame
+        self._earn_last = 0.0
+        self._earn_busy = False
+        self._earn_queue = queue.Queue()
+
+        top = ttk.Frame(f)
+        top.pack(fill=tk.X, pady=(10, 0))
+        self.earn_btn = ttk.Button(top, text="🔄  Atualizar", command=self.refresh_earnings)
+        self.earn_btn.pack(side=tk.LEFT)
+        self.earn_auto = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text=f"Atualizar a cada {EARN_REFRESH_S}s", variable=self.earn_auto).pack(
+            side=tk.LEFT, padx=(14, 0))
+        ttk.Button(top, text="Abrir painel da pool ↗", command=lambda: webbrowser.open(POOL_SITE)).pack(
+            side=tk.LEFT, padx=(14, 0))
+        self.earn_status = ttk.Label(top, text="", style="Muted.TLabel")
+        self.earn_status.pack(side=tk.RIGHT)
+
+        hero = ttk.Frame(f)
+        hero.pack(fill=tk.X, pady=(8, 0))
+        ttk.Label(hero, text="saldo pendente na pool", style="Muted.TLabel").pack()
+        self.earn_due = tk.Label(hero, text="-- XMR", font=font_mono(26, "bold"), bg=C["bg"], fg=C["accent"])
+        self.earn_due.pack()
+        self.earn_due_fiat = ttk.Label(hero, text="", style="Muted.TLabel")
+        self.earn_due_fiat.pack()
+        self.earn_progress = ttk.Progressbar(hero, style="Earn.Horizontal.TProgressbar", maximum=100, length=420)
+        self.earn_progress.pack(pady=(8, 2))
+        self.earn_progress_lbl = ttk.Label(hero, text="", style="Muted.TLabel")
+        self.earn_progress_lbl.pack()
+
+        c = self.card(f, "Resumo")
+        fields = [
+            ("paid", "Total pago"), ("txns", "Pagamentos"), ("price", "Cotação XMR"),
+            ("daily", "Estimativa/dia"), ("monthly", "Estimativa/mês"), ("eta", "Próximo pagamento"),
+            ("pool_hr", "Hashrate na pool"), ("shares", "Shares válidas"), ("last", "Último share"),
+        ]
+        self.earn_labels = {}
+        for i, (key, title) in enumerate(fields):
+            r, col = divmod(i, 3)
+            cell = ttk.Frame(c)
+            cell.grid(row=r, column=col, sticky=tk.W, padx=(0, 24), pady=3)
+            ttk.Label(cell, text=title, style="Muted.TLabel").pack(side=tk.LEFT)
+            lbl = ttk.Label(cell, text="--", style="Value.TLabel")
+            lbl.pack(side=tk.LEFT, padx=(8, 0))
+            self.earn_labels[key] = lbl
+        for col in range(3):
+            c.columnconfigure(col, weight=1, uniform="earn")
+        self.earn_note = ttk.Label(c, text="", style="Muted.TLabel", wraplength=860, justify=tk.LEFT)
+        self.earn_note.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(6, 0))
+
+        bottom = ttk.Frame(f)
+        bottom.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
+        bottom.columnconfigure(0, weight=1)
+        bottom.columnconfigure(1, weight=1)
+        bottom.rowconfigure(0, weight=1)
+
+        wcard = ttk.LabelFrame(bottom, text="  Computadores (Rig ID)  ", padding=8)
+        wcard.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 8))
+        self.earn_workers = ttk.Treeview(wcard, columns=("rig", "hr", "last"), show="headings", height=5)
+        for col, title, w in [("rig", "Rig ID", 140), ("hr", "Hashrate (pool)", 110), ("last", "Último share", 100)]:
+            self.earn_workers.heading(col, text=title)
+            self.earn_workers.column(col, width=w, minwidth=60, anchor=tk.CENTER)
+        self.earn_workers.pack(fill=tk.BOTH, expand=True)
+
+        pcard = ttk.LabelFrame(bottom, text="  Pagamentos recentes  ", padding=8)
+        pcard.grid(row=0, column=1, sticky=tk.NSEW)
+        self.earn_payments = ttk.Treeview(pcard, columns=("date", "amount", "tx"), show="headings", height=5)
+        for col, title, w in [("date", "Data", 120), ("amount", "Valor (XMR)", 110), ("tx", "Transação", 120)]:
+            self.earn_payments.heading(col, text=title)
+            self.earn_payments.column(col, width=w, minwidth=60, anchor=tk.CENTER)
+        self.earn_payments.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(f, text="Consulta a API pública da supportxmr com o endereço da sua carteira e a cotação "
+                          "no CoinGecko. Nenhum outro dado é enviado.", style="Muted.TLabel").pack(anchor=tk.W, pady=(8, 0))
+        self._earn_auto_tick()
+
+    def _earn_auto_tick(self):
+        if (self.earn_auto.get() and self.notebook.select() == str(self.earn_frame)
+                and time.time() - self._earn_last >= EARN_REFRESH_S):
+            self.refresh_earnings()
+        self.root.after(5000, self._earn_auto_tick)
+
+    def refresh_earnings(self):
+        if self._earn_busy:
+            return
+        wallet = self.wallet_addr.get().strip()
+        pool = self.pool_url.get().strip().lower()
+        if "supportxmr" not in pool:
+            self.earn_status.configure(text="⚠ A aba Ganhos funciona só com a pool supportxmr", foreground=C["warn"])
+            return
+        if not MONERO_ADDR_RE.match(wallet):
+            self.earn_status.configure(text="⚠ Informe um endereço Monero válido na aba Pool", foreground=C["warn"])
+            return
+        self._earn_busy = True
+        self._earn_last = time.time()
+        self.earn_btn.state(["disabled"])
+        self.earn_status.configure(text="⏳ Consultando a pool…", foreground=C["muted"])
+        threading.Thread(target=self._earn_fetch, args=(wallet,), daemon=True).start()
+        self.root.after(200, self._earn_drain)
+
+    def _earn_fetch(self, wallet):
+        # Thread separada: só faz HTTP e coloca o resultado na fila
+        headers = {"Accept": "application/json", "User-Agent": HTTP_UA}
+        w = urllib.parse.quote(wallet, safe="")
+        out = {}
+        try:
+            out["stats"] = self._get_json(f"{POOL_API}/miner/{w}/stats", headers, timeout=15)
+            optional = {
+                "user": f"{POOL_API}/user/{w}",
+                "payments": f"{POOL_API}/miner/{w}/payments?page=0&limit=10",
+                "workers": f"{POOL_API}/miner/{w}/stats/allWorkers",
+                "network": f"{POOL_API}/network/stats",
+                "config": f"{POOL_API}/config",
+                "price": PRICE_API,
+            }
+            for key, url in optional.items():
+                try:
+                    out[key] = self._get_json(url, headers, timeout=15)
+                except Exception:
+                    out[key] = None
+            self._earn_queue.put(("ok", out))
+        except Exception as e:
+            self._earn_queue.put(("err", e))
+
+    def _earn_drain(self):
+        try:
+            status, data = self._earn_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(200, self._earn_drain)
+            return
+        self._earn_busy = False
+        self.earn_btn.state(["!disabled"])
+        if status == "ok":
+            try:
+                self.update_earnings(data)
+                self.earn_status.configure(text=f"● Atualizado às {time.strftime('%H:%M:%S')}", foreground=C["ok"])
+            except Exception as e:  # resposta inesperada da API
+                self.earn_status.configure(text=f"❌ Resposta inesperada da pool: {e}", foreground=C["err"])
+        else:
+            msg = str(getattr(data, "reason", data))
+            self.earn_status.configure(text=f"❌ Não foi possível consultar a pool: {msg}", foreground=C["err"])
+
+    def update_earnings(self, d):
+        st = d["stats"] or {}
+        due = (st.get("amtDue") or 0) / ATOMIC
+        paid = (st.get("amtPaid") or 0) / ATOMIC
+        user = (d.get("user") or {}).get("msg") or {}
+        cfg = d.get("config") or {}
+        threshold = (user.get("payout_threshold") or cfg.get("min_wallet_payout") or 0) / ATOMIC
+        price = (d.get("price") or {}).get("monero") or {}
+        brl = price.get("brl")
+        fiat = (lambda x: fmt_money(x * brl)) if brl else (lambda x: None)
+
+        self.earn_due.configure(text=f"{fmt_xmr(due)} XMR")
+        self.earn_due_fiat.configure(text=f"≈ {fiat(due)}" if brl else "")
+        if threshold:
+            pct = min(100.0, due / threshold * 100)
+            self.earn_progress["value"] = pct
+            pct_txt = f"{pct:.2f}%" if pct >= 0.01 else f"{pct:.6f}%".rstrip("0")
+            self.earn_progress_lbl.configure(
+                text=f"{pct_txt} do pagamento mínimo ({fmt_xmr(threshold)} XMR). "
+                     "O limite é configurável no painel da pool.")
+        L = self.earn_labels
+        L["paid"].configure(text=f"{fmt_xmr(paid)} XMR")
+        L["txns"].configure(text=str(st.get("txnCount", 0)))
+        L["price"].configure(text=fmt_money(brl) if brl else "--")
+        L["pool_hr"].configure(text=fmt_hashrate(st.get("hash")))
+        valid, invalid = st.get("validShares", 0), st.get("invalidShares", 0)
+        L["shares"].configure(text=f"{valid}" + (f" ({invalid} inválidas)" if invalid else ""))
+        L["last"].configure(text=fmt_ago(st.get("lastHash")))
+
+        # Estimativa: fração do hashrate da rede x recompensa x 720 blocos/dia, menos a taxa da pool.
+        # Usa a média local do XMRig (mais estável); sem ela, o hashrate que a pool enxerga.
+        net = d.get("network") or {}
+        hr, src = (self.local_hr, "média do XMRig neste PC") if self.local_hr else (st.get("hash"), "hashrate visto pela pool")
+        daily = None
+        if hr and net.get("difficulty") and net.get("value"):
+            fee = float(cfg.get("pplns_fee", 0.6)) / 100
+            daily = hr / (net["difficulty"] / 120) * (net["value"] / ATOMIC) * 720 * (1 - fee)
+        if daily:
+            L["daily"].configure(text=f"{fmt_xmr(round(daily, 8))} XMR" + (f" ({fiat(daily)})" if brl else ""))
+            L["monthly"].configure(text=f"{fmt_xmr(round(daily * 30, 8))} XMR" + (f" ({fiat(daily * 30)})" if brl else ""))
+            L["eta"].configure(text=fmt_days(max(0.0, threshold - due) / daily) if threshold else "--")
+            hint = "" if self.local_hr else (
+                " ⚠ O hashrate visto pela pool é impreciso: com o XMRig rodando, a estimativa usa a média real dele.")
+            self.earn_note.configure(text=(
+                f"Estimativa com {fmt_hashrate(hr)} ({src}). Na PPLNS o ganho real varia com a sorte da pool "
+                "e a cotação; não desconta energia elétrica." + hint))
+        else:
+            for k in ("daily", "monthly", "eta"):
+                L[k].configure(text="--")
+            self.earn_note.configure(text="Sem hashrate para estimar: inicie o XMRig ou aguarde a pool registrar shares.")
+
+        self.earn_workers.delete(*self.earn_workers.get_children())
+        workers = d.get("workers") or {}
+        for name, wk in sorted(workers.items()):
+            if name == "global" or not isinstance(wk, dict):
+                continue
+            self.earn_workers.insert("", tk.END, values=(name, fmt_hashrate(wk.get("hash")), fmt_ago(wk.get("lts"))))
+        if not self.earn_workers.get_children():
+            # A pool só lista computadores que enviaram shares nos últimos minutos
+            self.earn_workers.insert("", tk.END, values=("nenhum ativo agora", "", ""))
+
+        self.earn_payments.delete(*self.earn_payments.get_children())
+        payments = d.get("payments") if isinstance(d.get("payments"), list) else []
+        for p in payments[:10]:
+            ts = p.get("ts") or 0
+            ts = ts / 1000 if ts > 1e12 else ts
+            when = time.strftime("%d/%m/%Y %H:%M", time.localtime(ts)) if ts else "--"
+            tx = str(p.get("txnHash") or p.get("hash") or "")
+            self.earn_payments.insert("", tk.END, values=(when, fmt_xmr((p.get("amount") or 0) / ATOMIC),
+                                                          (tx[:10] + "…") if len(tx) > 10 else tx or "--"))
+        if not payments:
+            self.earn_payments.insert("", tk.END, values=("nenhum ainda", "", ""))
+
+    # ------------------------------------------------------------------
     # Log (Linux): mostra o xmrig.log do XMRig iniciado pelo GUI
     # ------------------------------------------------------------------
     def setup_log_tab(self):
@@ -1103,9 +1382,9 @@ class XMRigConfigGUI:
             self._fetch_busy = False
 
     @staticmethod
-    def _get_json(url, headers):
+    def _get_json(url, headers, timeout=3):
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _drain_api_queue(self, gen):
@@ -1151,6 +1430,8 @@ class XMRigConfigGUI:
         conn = summary.get("connection", {}) or {}
 
         self.hr_big.configure(text=fmt_hashrate(total[0]))
+        # Média mais estável disponível, usada na estimativa de ganhos
+        self.local_hr = total[2] or total[1] or total[0]
         self.hdr_hashrate.configure(text=fmt_hashrate(total[0]))
         L = self.stat_labels
         L["hr60"].configure(text=fmt_hashrate(total[1]))

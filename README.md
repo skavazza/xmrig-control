@@ -11,6 +11,7 @@ Funciona no **Windows x64** e no **Linux x86_64**.
 ## Recursos
 
 - **Monitor em tempo real**: hashrate (10s/60s/15m), gráfico, shares, ping, huge pages e hashrate por thread, via API HTTP local do XMRig (somente leitura, em `127.0.0.1`).
+- **Ganhos** (pool supportxmr): saldo pendente e total pago (em XMR e R$), progresso até o pagamento mínimo, estimativa por dia e por mês, previsão do próximo pagamento, computadores ativos e pagamentos recentes. Usa a API pública da pool com o endereço da sua carteira e a cotação do CoinGecko. Nenhum outro dado é enviado.
 - **Configuração por abas**: pool, carteira (com validação do endereço), CPU, rede e opções avançadas. Ao salvar, os campos que o GUI não edita são preservados.
 - **Iniciar e parar** o XMRig pelo GUI. No Linux, a saída aparece na aba **Log**.
 - **Portátil**: ao copiar a pasta para outro PC, o GUI detecta a troca e ajusta as threads (`auto`) e o Rig ID (nome do PC).
