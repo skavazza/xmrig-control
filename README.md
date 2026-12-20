@@ -14,6 +14,11 @@ Funciona no **Windows x64** e no **Linux x86_64**.
 - **Ganhos** (pool supportxmr): saldo pendente e total pago (em XMR e R$), progresso até o pagamento mínimo, estimativa por dia e por mês, previsão do próximo pagamento, computadores ativos e pagamentos recentes. Usa a API pública da pool com o endereço da sua carteira e a cotação do CoinGecko. Nenhum outro dado é enviado.
 - **Configuração por abas**: pool, carteira (com validação do endereço), CPU, rede e opções avançadas. Ao salvar, os campos que o GUI não edita são preservados.
 - **Iniciar e parar** o XMRig pelo GUI, no console ou **em segundo plano** (sem janela, com a saída na aba **Log**). No Linux ele sempre roda em segundo plano. Se você fechar o GUI e mantiver o XMRig minerando, reabra o GUI e clique em **Parar** para encerrá-lo.
+- **Automação** (aba ⏰):
+  - **Bandeja do sistema:** minimizar (e, se quiser, fechar) manda o app para perto do relógio. O ícone fica verde minerando, amarelo pausado e cinza parado, e o menu dele tem Abrir, Iniciar/Parar e Sair. Exige `pystray` e `Pillow` (`python -m pip install -r requirements.txt`), que os instaladores já tentam instalar.
+  - **Iniciar com o sistema:** abre o XMRig Control direto na bandeja ao entrar no Windows (registro `HKCU\...\Run`, sem precisar de administrador) ou no Linux (`~/.config/autostart`). Opcionalmente, já começa a minerar.
+  - **Agendamento:** escolha o horário de começar e de parar e os dias da semana. Horários que passam da meia-noite (ex.: 22:00 → 07:00) funcionam. O app inicia e para o XMRig sozinho, em segundo plano.
+  - Tudo isso depende do XMRig Control aberto (pode ficar só na bandeja). Abrir o app de novo só traz a janela existente para a frente.
 - **Portátil**: ao copiar a pasta para outro PC, o GUI detecta a troca e ajusta as threads (`auto`) e o Rig ID (nome do PC).
 - **Instaladores** para Windows e Linux: baixam o release oficial do GitHub e só instalam se o SHA256 conferir.
 
@@ -60,6 +65,7 @@ Exemplo real (Intel Core 5 320, 6 núcleos): 2 threads → 1.199 H/s · 4 → 1.
 ```
 ├── xmrig_config_gui.py       # o XMRig Control (Python + Tkinter)
 ├── config.example.json       # modelo de configuração (sem dados pessoais)
+├── requirements.txt          # opcionais do GUI: pystray e Pillow (ícone na bandeja)
 ├── Instalar XMRig.bat        # Windows: baixa e instala o XMRig
 ├── Abrir XMRig Control.bat   # Windows: abre o GUI
 ├── Criar atalhos.bat         # Windows: atalhos com os caminhos deste PC

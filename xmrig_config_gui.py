@@ -4,12 +4,15 @@ Windows: abra com "Abrir XMRig Control.bat" (ou: pythonw xmrig_config_gui.py).
 Linux:   rode "bash setup_linux.sh" uma vez e depois "./xmrig_control.sh".
 """
 import copy
+import datetime
 import json
 import os
 import platform
 import queue
 import re
+import socket
 import subprocess
+import sys
 import threading
 import traceback
 import time
@@ -20,6 +23,13 @@ from collections import deque
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+
+try:  # ícone na bandeja (opcional): pip install pystray pillow
+    import pystray
+    from PIL import Image, ImageDraw
+    HAS_TRAY = True
+except Exception:
+    HAS_TRAY = False
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG = os.path.join(BASE_DIR, "config.json")
@@ -39,6 +49,15 @@ PRICE_API = "https://api.coingecko.com/api/v3/simple/price?ids=monero&vs_currenc
 ATOMIC = 1e12            # 1 XMR = 10^12 piconeros
 EARN_REFRESH_S = 60      # atualização automática da aba Ganhos
 HTTP_UA = "xmrig-control"
+
+# Automação
+INSTANCE_PORT = 18089    # porta local usada para manter uma única janela aberta
+AUTOSTART_NAME = "XMRig Control"
+AUTOSTART_REG = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_DESKTOP = os.path.join(os.path.expanduser("~"), ".config", "autostart", "xmrig-control.desktop")
+SCHEDULE_TICK_MS = 15000
+TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+WEEKDAYS = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]  # datetime.weekday(): 0 = segunda
 
 C = {
     "bg": "#1e1e1e",
@@ -207,8 +226,107 @@ def deep_merge(base, override):
     return out
 
 
+# ----------------------------------------------------------------------
+# Iniciar com o sistema
+# ----------------------------------------------------------------------
+def autostart_command():
+    """Comando que o sistema executa no login: abre o GUI direto na bandeja."""
+    script = os.path.abspath(__file__)
+    if IS_WINDOWS:
+        exe = sys.executable
+        pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")  # sem janela de console
+        if os.path.exists(pyw):
+            exe = pyw
+        return f'"{exe}" "{script}" --tray'
+    return f'"{os.path.join(BASE_DIR, "xmrig_control.sh")}" --tray'
+
+
+def autostart_get():
+    """Retorna o comando registrado para iniciar com o sistema, ou None."""
+    try:
+        if IS_WINDOWS:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG) as k:
+                return winreg.QueryValueEx(k, AUTOSTART_NAME)[0]
+        if os.path.exists(AUTOSTART_DESKTOP):
+            with open(AUTOSTART_DESKTOP, encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("Exec="):
+                        return line[5:].strip()
+            return ""
+    except OSError:
+        pass
+    return None
+
+
+def autostart_set(enable):
+    if IS_WINDOWS:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG, 0, winreg.KEY_SET_VALUE) as k:
+            if enable:
+                winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
+        return
+    if enable:
+        os.makedirs(os.path.dirname(AUTOSTART_DESKTOP), exist_ok=True)
+        with open(AUTOSTART_DESKTOP, "w", encoding="utf-8") as fh:
+            fh.write("[Desktop Entry]\nType=Application\nName=XMRig Control\n"
+                     "Comment=Abre o XMRig Control na bandeja\n"
+                     f"Exec={autostart_command()}\nPath={BASE_DIR}\nTerminal=false\n"
+                     "X-GNOME-Autostart-enabled=true\n")
+    elif os.path.exists(AUTOSTART_DESKTOP):
+        os.remove(AUTOSTART_DESKTOP)
+
+
+# ----------------------------------------------------------------------
+# Agendamento
+# ----------------------------------------------------------------------
+def parse_hhmm(text):
+    m = TIME_RE.match(str(text).strip())
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def schedule_active(sch, now):
+    """True se `now` está dentro do horário de mineração. None se o agendamento está desligado.
+    Horário que passa da meia-noite (ex.: 22:00 → 07:00) conta para o dia em que começou.
+    Início igual ao fim = o dia inteiro."""
+    if not sch or not sch.get("enabled"):
+        return None
+    start, stop = parse_hhmm(sch.get("start")), parse_hhmm(sch.get("stop"))
+    if start is None or stop is None:
+        return None
+    days = set(sch.get("days", range(7)))
+    t = now.hour * 60 + now.minute
+    today, yesterday = now.weekday(), (now.weekday() - 1) % 7
+    if start == stop:
+        return today in days
+    if start < stop:
+        return today in days and start <= t < stop
+    if t >= start:
+        return today in days
+    return t < stop and yesterday in days
+
+
+def schedule_next_change(sch, now):
+    """Próxima mudança (datetime, vai_minerar) nos próximos 8 dias, ou None."""
+    current = schedule_active(sch, now)
+    if current is None:
+        return None
+    probe = now.replace(second=0, microsecond=0)
+    for _ in range(8 * 24 * 60):
+        probe += datetime.timedelta(minutes=1)
+        state = schedule_active(sch, probe)
+        if state != current:
+            return probe, state
+    return None
+
+
 class XMRigConfigGUI:
-    def __init__(self, root):
+    def __init__(self, root, start_hidden=False):
         self.root = root
         self.config_path = DEFAULT_CONFIG
         self.loaded_config = {}
@@ -243,9 +361,24 @@ class XMRigConfigGUI:
         self.check_machine()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.bind("<Unmap>", self._on_unmap)
+        self.setup_tray()
         self._watch_process()
         if self.api_enabled_var.get():
             self.root.after(500, self.start_monitor)
+
+        # Aberto pelo "iniciar com o sistema" (--tray): vai direto para a bandeja
+        self.started_hidden = start_hidden
+        if start_hidden:
+            if self.tray:
+                self.root.withdraw()
+            else:
+                self.root.iconify()
+            sch = self.settings.get("schedule") or {}
+            if self.settings.get("autostart_mine") and not sch.get("enabled"):
+                self.root.after(5000, lambda: self.run_xmrig(auto=True))
+        self._sched_prev = None
+        self.root.after(3000, self._schedule_tick)  # o agendamento decide sozinho se deve minerar
 
     # ------------------------------------------------------------------
     # Tema
@@ -274,7 +407,7 @@ class XMRigConfigGUI:
 
         s.configure("TNotebook", background=C["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0))
         s.configure("TNotebook.Tab", background=C["surface"], foreground=C["muted"],
-                    padding=(16, 7), borderwidth=0, lightcolor=C["surface"], bordercolor=C["bg"])
+                    padding=(12, 7), borderwidth=0, lightcolor=C["surface"], bordercolor=C["bg"])
         s.map("TNotebook.Tab",
               background=[("selected", C["surface2"]), ("active", C["hover"])],
               foreground=[("selected", C["fg"]), ("active", C["fg"])],
@@ -344,6 +477,7 @@ class XMRigConfigGUI:
         tabs = [
             ("monitor_frame", "  📈  Monitor  ", self.setup_monitor_tab),
             ("earn_frame", "  💰  Ganhos  ", self.setup_earnings_tab),
+            ("auto_frame", "  ⏰  Automação  ", self.setup_automation_tab),
             ("pool_frame", "  🌐  Pool  ", self.setup_pool_tab),
             ("cpu_frame", "  ⚙️  CPU  ", self.setup_cpu_tab),
             ("net_frame", "  🔌  Rede  ", self.setup_network_tab),
@@ -355,7 +489,7 @@ class XMRigConfigGUI:
         for attr, title, builder in tabs:
             frame = ttk.Frame(self.notebook, padding=(12, 6, 12, 12))
             setattr(self, attr, frame)
-            self.notebook.add(frame, text=title)
+            self.notebook.add(frame, text=" ".join(title.split()))  # compacto: 9 abas cabem na janela
             builder()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
@@ -648,6 +782,10 @@ class XMRigConfigGUI:
     def save_settings(self):
         self.settings["threads"] = self.force_threads_var.get()
         self.settings["background"] = bool(self.background_var.get())
+        if hasattr(self, "minimize_to_tray_var"):
+            self.settings["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
+            self.settings["close_to_tray"] = bool(self.close_to_tray_var.get())
+            self.settings["autostart_mine"] = bool(self.autostart_mine_var.get())
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
                 json.dump(self.settings, fh, indent=4)
@@ -860,16 +998,22 @@ class XMRigConfigGUI:
     def xmrig_running(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def run_xmrig(self):
+    def run_xmrig(self, auto=False):
+        """Inicia o XMRig. auto=True (agendamento/início com o sistema): sem perguntas,
+        sempre em segundo plano e usando o config já salvo. Retorna True se iniciou."""
         if self.xmrig_running():
             self.set_status("O XMRig já está rodando", "warn")
-            return
+            return False
         if self.api_online:
-            messagebox.showinfo("XMRig", "Já existe um XMRig rodando (aberto fora deste programa).")
-            return
+            if not auto:
+                messagebox.showinfo("XMRig", "Já existe um XMRig rodando (aberto fora deste programa).")
+            return False
 
         exe = DEFAULT_EXE
         if not os.path.exists(exe):
+            if auto:
+                self.auto_error(f"{EXE_NAME} não encontrado: instale o XMRig primeiro")
+                return False
             if not IS_WINDOWS and os.path.exists(os.path.join(BASE_DIR, "setup_linux.sh")):
                 if not messagebox.askyesno(
                         "XMRig não instalado",
@@ -881,25 +1025,31 @@ class XMRigConfigGUI:
                 title=f"Selecione o {EXE_NAME}",
                 filetypes=[("Executável", "*.exe")] if IS_WINDOWS else [("Todos os arquivos", "*")])
             if not exe:
-                return
+                return False
 
-        if self.is_dirty() or not os.path.exists(self.config_path):
+        if auto:
+            if not os.path.exists(self.config_path):
+                self.auto_error("config.json não existe: configure e salve no XMRig Control")
+                return False
+        elif self.is_dirty() or not os.path.exists(self.config_path):
             ans = messagebox.askyesnocancel(
                 "Alterações não salvas",
                 f"Salvar as alterações em {os.path.basename(self.config_path)} antes de iniciar?")
             if ans is None:
-                return
+                return False
             if ans and not self.save_config():
-                return
+                return False
 
         args = [exe, "-c", self.config_path]
         threads = self.force_threads_var.get()
         if threads.isdigit():
             # Neste CPU o XMRig ignora listas de threads do config acima de 2; só o --threads vale
             args.append(f"--threads={threads}")
-        self.save_settings()
+        if not auto:
+            self.save_settings()
 
-        background = self.run_background()
+        # Inícios automáticos são sempre sem janela (o app pode estar só na bandeja)
+        background = True if auto else self.run_background()
         self.proc_background = background
         try:
             if not background:
@@ -917,18 +1067,28 @@ class XMRigConfigGUI:
                 else:
                     self.proc = subprocess.Popen(args, cwd=os.path.dirname(exe), start_new_session=True, **quiet)
         except OSError as e:
-            messagebox.showerror("Erro ao iniciar", str(e))
-            return
+            if auto:
+                self.auto_error(f"erro ao iniciar o XMRig: {e}")
+            else:
+                messagebox.showerror("Erro ao iniciar", str(e))
+            return False
 
         self.set_header_state("● Iniciando…", C["warn"])
         where = "em segundo plano, saída na aba Log" if background else "no console"
         self.set_status(f"XMRig iniciado {where} (PID {self.proc.pid})", "ok")
         self._refresh_buttons()
         if self.api_enabled_var.get():
-            self.notebook.select(self.monitor_frame)
+            if not auto:
+                self.notebook.select(self.monitor_frame)
             self.root.after(1500, self.start_monitor)
-        elif background:
+        elif background and not auto:
             self.notebook.select(self.log_frame)
+        return True
+
+    def auto_error(self, msg):
+        """Erro numa ação automática: barra de status + notificação da bandeja (sem janelas modais)."""
+        self.set_status(f"Automação: {msg}", "err")
+        self.tray_notify("XMRig Control", msg)
 
     def stop_xmrig(self):
         if self.xmrig_running():
@@ -972,6 +1132,14 @@ class XMRigConfigGUI:
         self.stop_btn.state(["!disabled"] if running else ["disabled"])
 
     def on_close(self):
+        """Botão X: vai para a bandeja se essa opção estiver ligada; senão, sai."""
+        if self.tray and self.close_to_tray_var.get():
+            self.hide_to_tray()
+        else:
+            self.quit_app()
+
+    def quit_app(self):
+        self.show_window()  # as perguntas abaixo precisam da janela visível
         if self.is_dirty():
             ans = messagebox.askyesnocancel("Sair", "Há alterações não salvas. Salvar antes de sair?")
             if ans is None:
@@ -991,7 +1159,254 @@ class XMRigConfigGUI:
             if ans:
                 self.proc.terminate()
         self.monitoring = False
+        if self.tray:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
         self.root.destroy()
+
+    # ------------------------------------------------------------------
+    # Bandeja do sistema
+    # ------------------------------------------------------------------
+    def setup_tray(self):
+        self.tray = None
+        self._tray_queue = queue.Queue()
+        self._tray_state = None
+        self._tray_mining = False
+        self._tray_hint_shown = False
+        if HAS_TRAY:
+            try:
+                menu = pystray.Menu(
+                    pystray.MenuItem("Abrir XMRig Control", lambda: self._tray_queue.put("show"), default=True),
+                    pystray.MenuItem(lambda item: "■  Parar mineração" if self._tray_mining else "▶  Iniciar mineração",
+                                     lambda: self._tray_queue.put("toggle")),
+                    pystray.Menu.SEPARATOR,
+                    pystray.MenuItem("Sair", lambda: self._tray_queue.put("quit")),
+                )
+                self.tray = pystray.Icon("xmrig-control", self._tray_image(C["muted"]), "XMRig Control", menu)
+                self.tray.run_detached()
+            except Exception:
+                self.tray = None  # ex.: Linux sem suporte a ícones de bandeja
+        self._tray_poll()
+
+    @staticmethod
+    def _tray_image(color):
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((2, 2, 62, 62), radius=14, fill=C["surface2"])
+        d.ellipse((14, 14, 50, 50), fill=color)
+        d.ellipse((24, 24, 40, 40), fill=C["surface2"])
+        return img
+
+    def _tray_poll(self):
+        # Os cliques no menu chegam pela thread do pystray: executa na thread do Tk
+        try:
+            while True:
+                cmd = self._tray_queue.get_nowait()
+                if cmd == "show":
+                    self.show_window()
+                elif cmd == "toggle":
+                    if self.xmrig_running():
+                        self.stop_xmrig()
+                    elif self.api_online:
+                        self.show_window()  # XMRig aberto fora do app: stop_xmrig pergunta antes
+                        self.stop_xmrig()
+                    else:
+                        self.run_xmrig(auto=True)
+                elif cmd == "quit":
+                    self.quit_app()
+                    return
+        except queue.Empty:
+            pass
+        self._tray_ticks = getattr(self, "_tray_ticks", 0) + 1
+        if self._tray_ticks % 5 == 0:  # ~1 s: cor e dica do ícone
+            self._update_tray()
+        self.root.after(200, self._tray_poll)
+
+    def _update_tray(self):
+        if not self.tray:
+            return
+        paused = self.hdr_state.cget("text").startswith("⏸")
+        mining = self.xmrig_running() or self.api_online
+        self._tray_mining = mining
+        state = "paused" if paused else ("mining" if mining else "stopped")
+        if state != self._tray_state:
+            color = {"paused": C["warn"], "mining": C["accent"], "stopped": C["muted"]}[state]
+            self.tray.icon = self._tray_image(color)
+            self._tray_state = state
+            try:
+                self.tray.update_menu()
+            except Exception:
+                pass
+        hr = self.hdr_hashrate.cget("text")
+        label = {"paused": "Pausado", "mining": "Minerando", "stopped": "Parado"}[state]
+        has_hr = mining and any(ch.isdigit() for ch in hr)
+        self.tray.title = f"XMRig Control — {label}" + (f" · {hr}" if has_hr else "")
+
+    def tray_notify(self, title, msg):
+        if self.tray and getattr(self.tray, "HAS_NOTIFICATION", False):
+            try:
+                self.tray.notify(msg, title)
+            except Exception:
+                pass
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(300, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
+
+    def hide_to_tray(self):
+        self.root.withdraw()
+        if not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            what = "O XMRig continua minerando. " if (self.xmrig_running() or self.api_online) else ""
+            self.tray_notify("XMRig Control está na bandeja",
+                             what + "Clique no ícone para abrir; use Sair no menu para fechar.")
+
+    def _on_unmap(self, event):
+        # Minimizar (–) manda para a bandeja, se a opção estiver ligada
+        if event.widget is self.root and self.tray and self.minimize_to_tray_var.get():
+            self.root.after(50, lambda: self.root.state() == "iconic" and self.hide_to_tray())
+
+    # ------------------------------------------------------------------
+    # Aba Automação: bandeja, iniciar com o sistema e agendamento
+    # ------------------------------------------------------------------
+    def setup_automation_tab(self):
+        f = self.auto_frame
+        st = self.settings
+
+        c = self.card(f, "Bandeja do sistema")
+        self.minimize_to_tray_var = tk.BooleanVar(value=bool(st.get("minimize_to_tray", True)))
+        self.close_to_tray_var = tk.BooleanVar(value=bool(st.get("close_to_tray", False)))
+        ttk.Checkbutton(c, text="Minimizar (–) manda para a bandeja", variable=self.minimize_to_tray_var,
+                        command=self.save_settings).grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=2)
+        ttk.Checkbutton(c, text="Fechar (X) manda para a bandeja em vez de sair (para sair: Sair no menu do ícone)",
+                        variable=self.close_to_tray_var, command=self.save_settings).grid(
+            row=1, column=0, columnspan=3, sticky=tk.W, pady=2)
+        if not HAS_TRAY:
+            ttk.Label(c, text="⚠ Ícone na bandeja indisponível. Instale com:  python -m pip install pystray pillow",
+                      foreground=C["warn"]).grid(row=2, column=0, columnspan=3, sticky=tk.W, pady=(4, 0))
+
+        c = self.card(f, "Iniciar com o sistema")
+        current = autostart_get()
+        self.autostart_var = tk.BooleanVar(value=current is not None)
+        if current is not None and current != autostart_command():
+            try:
+                autostart_set(True)  # a pasta mudou de lugar: atualiza o caminho
+            except OSError:
+                pass
+        ttk.Checkbutton(c, text="Abrir o XMRig Control ao entrar no " + ("Windows" if IS_WINDOWS else "sistema") +
+                        " (direto na bandeja)", variable=self.autostart_var,
+                        command=self._toggle_autostart).grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=2)
+        self.autostart_mine_var = tk.BooleanVar(value=bool(st.get("autostart_mine", False)))
+        ttk.Checkbutton(c, text="Começar a minerar logo ao abrir (ignorado se o agendamento estiver ligado)",
+                        variable=self.autostart_mine_var, command=self.save_settings).grid(
+            row=1, column=0, columnspan=3, sticky=tk.W, pady=2)
+
+        c = self.card(f, "Agendamento")
+        sch = st.get("schedule") or {}
+        self.sched_enabled_var = tk.BooleanVar(value=bool(sch.get("enabled", False)))
+        ttk.Checkbutton(c, text="Minerar somente no horário abaixo (inicia e para sozinho)",
+                        variable=self.sched_enabled_var).grid(row=0, column=0, columnspan=3, sticky=tk.W, pady=2)
+        times = ttk.Frame(c)
+        times.grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=6)
+        ttk.Label(times, text="Começar às").pack(side=tk.LEFT)
+        self.sched_start = ttk.Entry(times, width=7, justify=tk.CENTER)
+        self.sched_start.insert(0, sch.get("start", "22:00"))
+        self.sched_start.pack(side=tk.LEFT, padx=(8, 18))
+        ttk.Label(times, text="Parar às").pack(side=tk.LEFT)
+        self.sched_stop = ttk.Entry(times, width=7, justify=tk.CENTER)
+        self.sched_stop.insert(0, sch.get("stop", "07:00"))
+        self.sched_stop.pack(side=tk.LEFT, padx=(8, 18))
+        ttk.Label(times, text="(HH:MM; se o fim for antes do início, passa da meia-noite)",
+                  style="Muted.TLabel").pack(side=tk.LEFT)
+        days = ttk.Frame(c)
+        days.grid(row=2, column=0, columnspan=3, sticky=tk.W)
+        ttk.Label(days, text="Dias").pack(side=tk.LEFT, padx=(0, 10))
+        chosen = set(sch.get("days", range(7)))
+        self.sched_day_vars = []
+        for i, name in enumerate(WEEKDAYS):
+            var = tk.BooleanVar(value=i in chosen)
+            ttk.Checkbutton(days, text=name, variable=var).pack(side=tk.LEFT, padx=(0, 8))
+            self.sched_day_vars.append(var)
+        bar = ttk.Frame(c)
+        bar.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(10, 0))
+        ttk.Button(bar, text="💾  Salvar agendamento", command=self.save_schedule).pack(side=tk.LEFT)
+        self.sched_status = ttk.Label(bar, text="", style="Muted.TLabel")
+        self.sched_status.pack(side=tk.LEFT, padx=(14, 0))
+
+        ttk.Label(f, text="O agendamento e o início automático só funcionam com o XMRig Control aberto "
+                          "(pode ficar só na bandeja). Mineração iniciada por eles roda em segundo plano, "
+                          "sem janela e sem o MSR mod.", style="Muted.TLabel", wraplength=900,
+                  justify=tk.LEFT).pack(anchor=tk.W, pady=(10, 0))
+        self.root.after(100, self._update_schedule_status)
+
+    def _toggle_autostart(self):
+        want = self.autostart_var.get()
+        try:
+            autostart_set(want)
+        except OSError as e:
+            self.autostart_var.set(not want)
+            messagebox.showerror("Iniciar com o sistema", f"Não foi possível alterar:\n{e}")
+            return
+        self.set_status("Vai abrir junto com o sistema, na bandeja" if want else "Não abre mais com o sistema", "ok")
+
+    def save_schedule(self):
+        start, stop = self.sched_start.get().strip(), self.sched_stop.get().strip()
+        if parse_hhmm(start) is None or parse_hhmm(stop) is None:
+            messagebox.showerror("Agendamento", "Use o formato HH:MM, por exemplo 22:00 e 07:30.")
+            return
+        days = [i for i, v in enumerate(self.sched_day_vars) if v.get()]
+        if self.sched_enabled_var.get() and not days:
+            messagebox.showerror("Agendamento", "Escolha pelo menos um dia da semana.")
+            return
+        self.settings["schedule"] = {"enabled": self.sched_enabled_var.get(), "start": start,
+                                     "stop": stop, "days": days}
+        self.save_settings()
+        self._sched_prev = None  # reavalia já: se estiver no horário, começa agora
+        self._schedule_tick(reschedule=False)
+        self.set_status("Agendamento salvo", "ok")
+
+    def _schedule_tick(self, reschedule=True):
+        sch = self.settings.get("schedule") or {}
+        active = schedule_active(sch, datetime.datetime.now())
+        if active is None:
+            self._sched_prev = None
+        elif self._sched_prev is None:
+            # Ao abrir o programa ou salvar o agendamento: começa se já estiver no horário
+            if active and self.run_xmrig(auto=True):
+                self.tray_notify("XMRig Control", "Mineração iniciada pelo agendamento")
+            self._sched_prev = active
+        elif active != self._sched_prev:
+            if active:
+                if self.run_xmrig(auto=True):
+                    self.tray_notify("XMRig Control", "Mineração iniciada pelo agendamento")
+            elif self.xmrig_running():
+                self.stop_xmrig()
+                self.tray_notify("XMRig Control", "Mineração parada pelo agendamento")
+            self._sched_prev = active
+        self._update_schedule_status()
+        if reschedule:
+            self.root.after(SCHEDULE_TICK_MS, self._schedule_tick)
+
+    def _update_schedule_status(self):
+        sch = self.settings.get("schedule") or {}
+        nxt = schedule_next_change(sch, datetime.datetime.now())
+        if not sch.get("enabled"):
+            text = "Agendamento desligado"
+        elif nxt is None:
+            text = "Nenhuma mudança prevista nos próximos dias"
+        else:
+            when, mine = nxt
+            today = datetime.date.today()
+            day = ("hoje" if when.date() == today else
+                   "amanhã" if when.date() == today + datetime.timedelta(days=1) else
+                   WEEKDAYS[when.weekday()].lower())
+            text = f"Próxima ação: {'iniciar' if mine else 'parar'} {day} às {when:%H:%M}"
+        self.sched_status.configure(text=text)
 
     # ------------------------------------------------------------------
     # Ganhos: saldo, pagamentos e estimativas pela API pública da supportxmr
@@ -1551,15 +1966,60 @@ class XMRigConfigGUI:
         c.create_text(w - pad_r, h - 4, text="agora", anchor=tk.SE, fill=C["muted"], font=font_mono(8))
 
 
+def single_instance():
+    """Garante uma janela só. Se já houver uma aberta, pede para ela aparecer e retorna None."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if IS_WINDOWS:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        srv.bind(("127.0.0.1", INSTANCE_PORT))
+        srv.listen(2)
+        return srv
+    except OSError:
+        srv.close()
+        try:
+            with socket.create_connection(("127.0.0.1", INSTANCE_PORT), timeout=2) as s:
+                s.sendall(b"show")
+        except OSError:
+            pass
+        return None
+
+
+def serve_instance(srv, app):
+    """Recebe pedidos de outra instância ("show") e mostra a janela."""
+    def loop():
+        while True:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    if conn.recv(16).startswith(b"show"):
+                        app._tray_queue.put("show")
+            except OSError:
+                return
+    threading.Thread(target=loop, daemon=True).start()
+
+
 def main():
+    start_hidden = "--tray" in sys.argv[1:]
+    srv = single_instance()
+    if srv is None:
+        return  # já estava aberto: a janela existente foi trazida para a frente
     try:  # texto nítido em telas com escala > 100%
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
     root = tk.Tk()
-    XMRigConfigGUI(root)
-    root.mainloop()
+    app = XMRigConfigGUI(root, start_hidden=start_hidden)
+    serve_instance(srv, app)
+    try:
+        root.mainloop()
+    finally:
+        if app.tray:  # a thread do ícone manteria o processo vivo
+            try:
+                app.tray.stop()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

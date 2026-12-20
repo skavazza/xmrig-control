@@ -34,6 +34,21 @@ if ($DryRun) {
     return
 }
 
+# Módulos opcionais do GUI (ícone na bandeja). Falhar aqui não impede a instalação do XMRig.
+$py = Get-Command py, python -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($py) {
+    & $py.Source -c 'import pystray, PIL' 2>$null
+    if ($LASTEXITCODE -eq 0) { Ok 'Módulos da bandeja (pystray, Pillow) já instalados' }
+    else {
+        Info 'Instalando os módulos da bandeja do sistema (pystray, Pillow)...'
+        & $py.Source -m pip install --user --disable-pip-version-check -q -r (Join-Path $root 'requirements.txt')
+        if ($LASTEXITCODE -eq 0) { Ok 'pystray e Pillow instalados' }
+        else { Warn 'Não deu para instalar pystray/Pillow: o GUI funciona, mas sem ícone na bandeja.' }
+    }
+} else {
+    Warn 'Python não encontrado: instale o Python 3 (python.org) para usar o XMRig Control.'
+}
+
 $exe = Join-Path $root 'xmrig.exe'
 if (-not $Force -and -not $ZipPath -and (Test-Path $exe)) {
     $current = (& $exe --version | Select-Object -First 1) -replace '.*?(\d+\.\d+\.\d+).*', '$1'

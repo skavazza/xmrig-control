@@ -1,0 +1,3 @@
+# Opcionais: ícone na bandeja do sistema. Sem eles o XMRig Control funciona, só não minimiza para a bandeja.
+pystray>=0.19
+pillow>=10

@@ -133,6 +133,16 @@ elif ! "$PY" -c 'import tkinter' >/dev/null 2>&1; then
 else
     ok "Python com Tkinter: $("$PY" --version 2>&1)"
 fi
+if [ -n "$PY" ] && ! "$PY" -c 'import pystray, PIL' >/dev/null 2>&1; then
+    # Opcional: ícone na bandeja. Distros com Python "gerenciado" (PEP 668) recusam pip --user.
+    if "$PY" -m pip install --user -q -r "$DIR/requirements.txt" >/dev/null 2>&1; then
+        ok "Módulos da bandeja instalados (pystray, Pillow)"
+    else
+        warn "Ícone na bandeja indisponível (opcional). Para ativar:"
+        echo "     Debian/Ubuntu: sudo apt install python3-pil python3-pip && pip install --user --break-system-packages pystray"
+        echo "     No GNOME, instale também a extensão AppIndicator."
+    fi
+fi
 
 # ---------------------------------------------------------------- huge pages
 WANT=1280   # ~2.5 GB: dataset do RandomX (1168 páginas de 2 MB) + folga para as threads
