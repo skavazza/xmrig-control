@@ -1,0 +1,85 @@
+# XMRig Control
+
+Interface gráfica para configurar, iniciar e monitorar o [XMRig](https://github.com/xmrig/xmrig) (mineração de Monero), com instaladores que baixam o XMRig oficial e conferem o SHA256.
+
+Funciona no **Windows x64** e no **Linux x86_64**.
+
+> ⚠️ **Use apenas em computadores seus ou com autorização explícita do dono.**
+> Minerar em máquinas de terceiros (trabalho, escola, clientes, nuvem) sem permissão é *cryptojacking*: viola políticas de uso, termos de serviço de provedores e é crime em vários países, inclusive no Brasil.
+> Num notebook, o custo de energia e o desgaste costumam superar o ganho. Faça a conta antes.
+
+## Recursos
+
+- **Monitor em tempo real**: hashrate (10s/60s/15m), gráfico, shares, ping, huge pages e hashrate por thread, via API HTTP local do XMRig (somente leitura, em `127.0.0.1`).
+- **Configuração por abas**: pool, carteira (com validação do endereço), CPU, rede e opções avançadas. Ao salvar, os campos que o GUI não edita são preservados.
+- **Iniciar e parar** o XMRig pelo GUI. No Linux, a saída aparece na aba **Log**.
+- **Portátil**: ao copiar a pasta para outro PC, o GUI detecta a troca e ajusta as threads (`auto`) e o Rig ID (nome do PC).
+- **Instaladores** para Windows e Linux: baixam o release oficial do GitHub e só instalam se o SHA256 conferir.
+
+## Instalação
+
+### Windows
+
+1. Instale o [Python 3](https://www.python.org/downloads/) marcando **"Add python.exe to PATH"** (o Tkinter já vem junto).
+2. Clone ou baixe este repositório.
+3. Rode **`Instalar XMRig.bat`**. Ele baixa o XMRig, confere o SHA256 e cria o `config.json`.
+4. Rode **`Abrir XMRig Control.bat`**, informe sua carteira na aba **Pool**, clique em **Salvar** e depois em **▶ Iniciar XMRig**.
+5. Opcional: **`Criar atalhos.bat`** cria atalhos na Área de Trabalho. O atalho de mineração roda como administrador, o que ativa o MSR mod e aumenta o hashrate.
+
+> O Windows Defender e outros antivírus costumam bloquear mineradores (`xmrig.exe`, `WinRing0x64.sys`). Se os arquivos sumirem, restaure-os pela Segurança do Windows. Faça isso só se você confia na origem: o instalador confere o hash do release oficial.
+
+### Linux
+
+```bash
+git clone <url-deste-repositorio> xmrig-control
+cd xmrig-control
+bash setup_linux.sh          # baixa o XMRig, confere o SHA256, cria os atalhos no menu
+./xmrig_control.sh           # abre o GUI
+./start.sh                   # ou minera direto no terminal (sudo ./start.sh ativa o MSR mod)
+```
+
+O `setup_linux.sh` avisa se faltar o Tkinter (`python3-tk` / `python3-tkinter` / `tk`) e oferece reservar huge pages. Isso **prende ~2,5 GB de RAM**, então ele pergunta antes. Opções: `--version X.Y.Z`, `--force`, `--hugepages`, `--no-hugepages`, `--dry-run`.
+
+Não há binário oficial do XMRig para Linux ARM64. Nesse caso é preciso [compilar a partir do código-fonte](https://xmrig.com/docs/miner/build/ubuntu).
+
+## Ajuste de threads (importante)
+
+Em alguns CPUs o XMRig **ignora** as listas de threads do `config.json` e usa menos threads do que o processador aguenta. Só a opção de linha de comando `--threads=N` funciona. Por isso o número de threads fica no campo **CPU → Threads de mineração** do GUI (salvo em `xmrig_control.json`) e é repassado por `start.cmd`, `start.sh` e pelo botão Iniciar.
+
+Para achar o melhor valor no seu PC, com o XMRig fechado:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\benchmark.ps1 -Threads 2,4,6
+```
+
+Exemplo real (Intel Core 5 320, 6 núcleos): 2 threads → 1.199 H/s · 4 → 1.671 H/s · **6 → 1.947 H/s (+62%)**.
+
+## Estrutura
+
+```
+├── xmrig_config_gui.py       # o XMRig Control (Python + Tkinter)
+├── config.example.json       # modelo de configuração (sem dados pessoais)
+├── Instalar XMRig.bat        # Windows: baixa e instala o XMRig
+├── Abrir XMRig Control.bat   # Windows: abre o GUI
+├── Criar atalhos.bat         # Windows: atalhos com os caminhos deste PC
+├── start.cmd                 # Windows: minera no console
+├── setup_linux.sh            # Linux: baixa e instala o XMRig
+├── xmrig_control.sh          # Linux: abre o GUI
+├── start.sh                  # Linux: minera no terminal
+└── scripts/
+    ├── instalar_windows.ps1
+    ├── criar_atalhos.ps1
+    └── benchmark.ps1
+```
+
+Ficam **fora do Git** (ver `.gitignore`): `config.json` (sua carteira), `xmrig_control.json` (dados do PC), os binários do XMRig, atalhos e logs.
+
+## Segurança
+
+- Os instaladores conferem o SHA256 do pacote contra o `SHA256SUMS` publicado no mesmo release, e também os hashes internos do executável. Isso garante que o download chegou íntegro, mas **não** valida a assinatura GPG (`SHA256SUMS.sig`).
+- A API HTTP do XMRig fica só em `127.0.0.1` e em modo somente leitura. Opcionalmente, defina um token na aba **Rede**.
+- Prefira TLS na conexão com a pool (ex.: `pool.supportxmr.com:443` com **Usar TLS** marcado).
+
+## Créditos
+
+[XMRig](https://github.com/xmrig/xmrig) é um projeto independente, licenciado sob GPL-3.0. Este repositório não inclui os binários do XMRig: eles são baixados do release oficial pelos instaladores.

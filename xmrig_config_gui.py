@@ -1,0 +1,1266 @@
+"""XMRig Control — configuração, execução e monitoramento do XMRig.
+
+Windows: abra com "Abrir XMRig Control.bat" (ou: pythonw xmrig_config_gui.py).
+Linux:   rode "bash setup_linux.sh" uma vez e depois "./xmrig_control.sh".
+"""
+import copy
+import json
+import os
+import platform
+import queue
+import re
+import subprocess
+import threading
+import traceback
+import urllib.request
+from collections import deque
+
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CONFIG = os.path.join(BASE_DIR, "config.json")
+EXAMPLE_CONFIG = os.path.join(BASE_DIR, "config.example.json")  # versionado no Git, sem dados pessoais
+IS_WINDOWS = os.name == "nt"
+EXE_NAME = "xmrig.exe" if IS_WINDOWS else "xmrig"
+DEFAULT_EXE = os.path.join(BASE_DIR, EXE_NAME)
+LOG_FILE = os.path.join(BASE_DIR, "xmrig.log")  # Linux: saída do XMRig iniciado pelo GUI
+SETTINGS_FILE = os.path.join(BASE_DIR, "xmrig_control.json")  # preferências do GUI (fora do config do XMRig)
+DEFAULT_API_PORT = 18088
+CHART_SAMPLES = 150  # pontos no gráfico (150 x 2s = 5 min)
+
+C = {
+    "bg": "#1e1e1e",
+    "surface": "#252526",
+    "surface2": "#2d2d30",
+    "hover": "#3e3e42",
+    "border": "#3c3c3c",
+    "fg": "#d4d4d4",
+    "muted": "#8a8a8a",
+    "disabled": "#5a5a5a",
+    "accent": "#4ec9b0",
+    "accent_fill": "#1f3d38",
+    "blue": "#0e639c",
+    "blue_hi": "#1177bb",
+    "red": "#a1260d",
+    "red_hi": "#c72e0f",
+    "ok": "#89d185",
+    "warn": "#cca700",
+    "err": "#f14c4c",
+}
+
+KNOWN_POOLS = {
+    "pool.supportxmr.com:3333": False,
+    "pool.supportxmr.com:443": True,
+    "gulf.moneroocean.stream:10128": False,
+    "pool.hashvault.pro:443": True,
+    "127.0.0.1:3333": False,  # P2Pool local
+}
+
+# Endereço padrão/subendereço (95) ou integrado (106), Base58 do Monero
+MONERO_ADDR_RE = re.compile(r"^[48][1-9A-HJ-NP-Za-km-z]{94}([1-9A-HJ-NP-Za-km-z]{11})?$")
+
+
+# Fontes: no Windows usa Segoe UI/Consolas; no Linux escolhe a primeira instalada da lista
+_FONTS = {"ui": "Segoe UI", "ui_sb": "Segoe UI Semibold", "mono": "Consolas", "sb_bold": False}
+
+
+def init_fonts(root):
+    if IS_WINDOWS:
+        return
+    import tkinter.font as tkfont
+    fams = set(tkfont.families(root))
+
+    def pick(options, fallback):
+        return next((f for f in options if f in fams), fallback)
+
+    ui = pick(["Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans", "Liberation Sans"], "Helvetica")
+    mono = pick(["Ubuntu Mono", "DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono"], "Courier")
+    _FONTS.update(ui=ui, ui_sb=ui, mono=mono, sb_bold=True)
+
+
+def font_ui(size, *style):
+    return (_FONTS["ui"], size, *style)
+
+
+def font_ui_sb(size, *style):
+    extra = ("bold",) if _FONTS["sb_bold"] and "bold" not in style else ()
+    return (_FONTS["ui_sb"], size, *extra, *style)
+
+
+def font_mono(size, *style):
+    return (_FONTS["mono"], size, *style)
+
+
+def fmt_hashrate(h):
+    if h is None:
+        return "--"
+    if h >= 1e6:
+        return f"{h / 1e6:.2f} MH/s"
+    if h >= 1e3:
+        return f"{h / 1e3:.2f} kH/s"
+    return f"{h:.1f} H/s"
+
+
+def fmt_duration(secs):
+    if not secs:
+        return "--"
+    secs = int(secs)
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}d {h:02d}h {m:02d}m"
+    return f"{h}h {m:02d}m {s:02d}s"
+
+
+def machine_info():
+    """Identifica este PC (nome + CPU) para saber quando a pasta foi copiada para outro."""
+    hostname = os.environ.get("COMPUTERNAME") or platform.node() or "pc"
+    cpu = platform.processor()
+    try:
+        if IS_WINDOWS:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                cpu = winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
+        else:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.lower().startswith("model name"):
+                        cpu = line.split(":", 1)[1].strip()
+                        break
+    except Exception:
+        pass
+    return {"hostname": hostname, "cpu": cpu, "cores": os.cpu_count()}
+
+
+def default_rig_id():
+    name = (os.environ.get("COMPUTERNAME") or platform.node() or "pc").lower()
+    return re.sub(r"[^a-z0-9_-]+", "-", name).strip("-") or "pc"
+
+
+def deep_merge(base, override):
+    """Aplica `override` sobre `base` preservando campos que o GUI não conhece."""
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        elif k == "pools" and isinstance(v, list) and v and isinstance(out.get(k), list) and out[k]:
+            first = deep_merge(out[k][0], v[0]) if isinstance(out[k][0], dict) else v[0]
+            out[k] = [first] + out[k][1:]  # mantém pools reserva
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+class XMRigConfigGUI:
+    def __init__(self, root):
+        self.root = root
+        self.config_path = DEFAULT_CONFIG
+        self.loaded_config = {}
+        self.saved_snapshot = None
+        self.proc = None
+        self.api_online = False
+        self.settings = self.load_settings()
+
+        self.root.title("XMRig Control")
+        scale = self.root.winfo_fpixels("1i") / 96.0
+        self.root.geometry(f"{int(1000 * scale)}x{int(780 * scale)}")
+        self.root.minsize(int(840 * scale), int(640 * scale))
+        self.root.configure(bg=C["bg"])
+
+        init_fonts(self.root)
+        self.setup_style()
+        self.setup_ui()
+
+        if os.path.exists(DEFAULT_CONFIG):
+            self.load_config_file(DEFAULT_CONFIG, quiet=True)
+        elif os.path.exists(EXAMPLE_CONFIG):
+            # Projeto recém-clonado: parte do exemplo, mas salva como config.json
+            self.load_config_file(EXAMPLE_CONFIG, quiet=True)
+            self.config_path = DEFAULT_CONFIG
+            self.saved_snapshot = None  # conta como alteração não salva
+            self.notebook.select(self.pool_frame)
+            self.set_status("Primeiro uso: informe sua carteira na aba Pool e clique em Salvar", "warn")
+        self.update_path_label()
+        self.validate_wallet()
+        self.check_machine()
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._watch_process()
+        if self.api_enabled_var.get():
+            self.root.after(500, self.start_monitor)
+
+    # ------------------------------------------------------------------
+    # Tema
+    # ------------------------------------------------------------------
+    def setup_style(self):
+        s = ttk.Style(self.root)
+        s.theme_use("clam")
+        base_font = font_ui(10)
+        self.root.option_add("*Font", base_font)
+        self.root.option_add("*TCombobox*Listbox*Background", C["surface2"])
+        self.root.option_add("*TCombobox*Listbox*Foreground", C["fg"])
+        self.root.option_add("*TCombobox*Listbox*selectBackground", C["blue"])
+        self.root.option_add("*TCombobox*Listbox*selectForeground", "#ffffff")
+
+        s.configure(".", background=C["bg"], foreground=C["fg"], font=base_font,
+                    bordercolor=C["border"], troughcolor=C["bg"], focuscolor=C["blue"])
+        s.configure("TFrame", background=C["bg"])
+        s.configure("TLabel", background=C["bg"], foreground=C["fg"])
+        s.configure("Muted.TLabel", foreground=C["muted"], font=font_ui(9))
+        s.configure("Value.TLabel", font=font_mono(10, "bold"))
+
+        s.configure("TLabelframe", background=C["bg"], bordercolor=C["border"],
+                    lightcolor=C["bg"], darkcolor=C["bg"], relief="solid", borderwidth=1)
+        s.configure("TLabelframe.Label", background=C["bg"], foreground=C["accent"],
+                    font=font_ui_sb(10))
+
+        s.configure("TNotebook", background=C["bg"], borderwidth=0, tabmargins=(0, 0, 0, 0))
+        s.configure("TNotebook.Tab", background=C["surface"], foreground=C["muted"],
+                    padding=(16, 7), borderwidth=0, lightcolor=C["surface"], bordercolor=C["bg"])
+        s.map("TNotebook.Tab",
+              background=[("selected", C["surface2"]), ("active", C["hover"])],
+              foreground=[("selected", C["fg"]), ("active", C["fg"])],
+              lightcolor=[("selected", C["accent"])])
+
+        field = dict(fieldbackground=C["surface2"], foreground=C["fg"], bordercolor=C["border"],
+                     lightcolor=C["surface2"], darkcolor=C["surface2"], insertcolor=C["fg"], padding=5)
+        s.configure("TEntry", **field)
+        s.map("TEntry", bordercolor=[("focus", C["blue"])], lightcolor=[("focus", C["blue"])])
+        s.configure("TCombobox", background=C["surface2"], arrowcolor=C["fg"],
+                    selectbackground=C["blue"], selectforeground="#ffffff", **field)
+        s.map("TCombobox",
+              fieldbackground=[("readonly", C["surface2"])],
+              foreground=[("readonly", C["fg"])],
+              background=[("active", C["hover"])],
+              bordercolor=[("focus", C["blue"])],
+              selectbackground=[("readonly", C["surface2"])],
+              selectforeground=[("readonly", C["fg"])])
+
+        s.configure("TCheckbutton", background=C["bg"], foreground=C["fg"],
+                    indicatorbackground=C["surface2"], indicatorforeground="#ffffff",
+                    indicatorrelief="flat", padding=(0, 3))
+        s.map("TCheckbutton",
+              background=[("active", C["bg"])],
+              indicatorbackground=[("selected", C["blue"]), ("active", C["hover"])])
+
+        btn = dict(borderwidth=1, focusthickness=0, padding=(14, 7), font=font_ui(10))
+        s.configure("TButton", background=C["surface2"], foreground=C["fg"],
+                    bordercolor=C["border"], lightcolor=C["surface2"], darkcolor=C["surface2"], **btn)
+        s.map("TButton",
+              background=[("disabled", C["surface"]), ("active", C["hover"])],
+              foreground=[("disabled", C["disabled"])])
+        for name, color, hi in (("Accent", C["blue"], C["blue_hi"]), ("Danger", C["red"], C["red_hi"])):
+            s.configure(f"{name}.TButton", background=color, foreground="#ffffff", bordercolor=color,
+                        lightcolor=color, darkcolor=color, **{**btn, "font": font_ui_sb(10)})
+            s.map(f"{name}.TButton",
+                  background=[("disabled", C["surface"]), ("active", hi)],
+                  bordercolor=[("disabled", C["border"])],
+                  foreground=[("disabled", C["disabled"])])
+
+        s.configure("Treeview", background=C["surface"], fieldbackground=C["surface"],
+                    foreground=C["fg"], rowheight=26, borderwidth=0, font=font_mono(10))
+        s.map("Treeview", background=[("selected", C["blue"])])
+        s.configure("Treeview.Heading", background=C["surface2"], foreground=C["muted"],
+                    relief="flat", borderwidth=0, font=font_ui_sb(9))
+        s.map("Treeview.Heading", background=[("active", C["hover"])])
+
+        s.configure("Vertical.TScrollbar", background=C["surface2"], troughcolor=C["bg"],
+                    bordercolor=C["bg"], arrowcolor=C["fg"], lightcolor=C["surface2"], darkcolor=C["surface2"])
+        s.configure("TSeparator", background=C["border"])
+
+    # ------------------------------------------------------------------
+    # Estrutura
+    # ------------------------------------------------------------------
+    def setup_ui(self):
+        self.build_header()
+        self.build_status_bar()
+        self.build_action_bar()
+
+        body = ttk.Frame(self.root)
+        body.pack(fill=tk.BOTH, expand=True, padx=16, pady=(10, 0))
+        self.notebook = ttk.Notebook(body)
+        self.notebook.pack(fill=tk.BOTH, expand=True)
+
+        tabs = [
+            ("monitor_frame", "  📈  Monitor  ", self.setup_monitor_tab),
+            ("pool_frame", "  🌐  Pool  ", self.setup_pool_tab),
+            ("cpu_frame", "  ⚙️  CPU  ", self.setup_cpu_tab),
+            ("net_frame", "  🔌  Rede  ", self.setup_network_tab),
+            ("adv_frame", "  🔧  Avançado  ", self.setup_advanced_tab),
+            ("preview_frame", "  📄  Config JSON  ", self.setup_preview_tab),
+        ]
+        if not IS_WINDOWS:
+            # No Windows o XMRig abre no próprio console; no Linux a saída aparece aqui
+            tabs.insert(1, ("log_frame", "  📜  Log  ", self.setup_log_tab))
+        for attr, title, builder in tabs:
+            frame = ttk.Frame(self.notebook, padding=(12, 6, 12, 12))
+            setattr(self, attr, frame)
+            self.notebook.add(frame, text=title)
+            builder()
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+    def build_header(self):
+        hdr = tk.Frame(self.root, bg=C["surface"])
+        hdr.pack(fill=tk.X)
+        left = tk.Frame(hdr, bg=C["surface"])
+        left.pack(side=tk.LEFT, padx=18, pady=10)
+        tk.Label(left, text="⛏  XMRig Control", font=font_ui_sb(16),
+                 bg=C["surface"], fg=C["fg"]).pack(anchor=tk.W)
+        tk.Label(left, text="Configuração, execução e monitoramento", font=font_ui(9),
+                 bg=C["surface"], fg=C["muted"]).pack(anchor=tk.W)
+
+        right = tk.Frame(hdr, bg=C["surface"])
+        right.pack(side=tk.RIGHT, padx=18)
+        self.hdr_hashrate = tk.Label(right, text="", font=font_mono(16, "bold"),
+                                     bg=C["surface"], fg=C["accent"])
+        self.hdr_hashrate.pack(side=tk.RIGHT, padx=(14, 0))
+        self.hdr_state = tk.Label(right, text="● Parado", font=font_ui_sb(11),
+                                  bg=C["surface"], fg=C["muted"])
+        self.hdr_state.pack(side=tk.RIGHT)
+
+    def build_action_bar(self):
+        bar = ttk.Frame(self.root, padding=(16, 10))
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Button(bar, text="📂  Abrir…", command=self.load_config).pack(side=tk.LEFT)
+        ttk.Button(bar, text="💾  Salvar", command=self.save_config).pack(side=tk.LEFT, padx=6)
+        ttk.Button(bar, text="Salvar como…", command=self.save_config_as).pack(side=tk.LEFT)
+
+        self.stop_btn = ttk.Button(bar, text="■  Parar", style="Danger.TButton", command=self.stop_xmrig)
+        self.stop_btn.pack(side=tk.RIGHT)
+        self.run_btn = ttk.Button(bar, text="▶  Iniciar XMRig", style="Accent.TButton", command=self.run_xmrig)
+        self.run_btn.pack(side=tk.RIGHT, padx=6)
+        self.stop_btn.state(["disabled"])
+
+    def build_status_bar(self):
+        bar = tk.Frame(self.root, bg=C["surface"])
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        self.status_msg = tk.Label(bar, text="Pronto", anchor=tk.W, font=font_ui(9),
+                                   bg=C["surface"], fg=C["muted"])
+        self.status_msg.pack(side=tk.LEFT, padx=12, pady=4)
+        self.path_label = tk.Label(bar, text="", anchor=tk.E, font=font_ui(9),
+                                   bg=C["surface"], fg=C["muted"])
+        self.path_label.pack(side=tk.RIGHT, padx=12, pady=4)
+
+    # Helpers de layout
+    def card(self, parent, title, expand=False):
+        lf = ttk.LabelFrame(parent, text=f"  {title}  ", padding=(16, 10, 16, 12))
+        lf.pack(fill=tk.BOTH if expand else tk.X, expand=expand, pady=(10, 0))
+        lf.columnconfigure(1, weight=1)
+        return lf
+
+    def row(self, card, r, label, widget, hint=None, sticky=tk.W):
+        ttk.Label(card, text=label).grid(row=r, column=0, sticky=tk.W, pady=5, padx=(0, 14))
+        widget.grid(row=r, column=1, sticky=sticky, pady=5)
+        if hint:
+            ttk.Label(card, text=hint, style="Muted.TLabel").grid(row=r, column=2, sticky=tk.W, padx=(12, 0))
+
+    def check(self, card, r, text, var):
+        ttk.Checkbutton(card, text=text, variable=var).grid(row=r, column=0, columnspan=3, sticky=tk.W, pady=2)
+
+    @staticmethod
+    def set_entry(entry, value):
+        entry.delete(0, tk.END)
+        entry.insert(0, "" if value is None else str(value))
+
+    def set_status(self, msg, kind="info"):
+        color = {"info": C["muted"], "ok": C["ok"], "warn": C["warn"], "err": C["err"]}[kind]
+        self.status_msg.configure(text=msg, fg=color)
+
+    def set_header_state(self, text, color):
+        self.hdr_state.configure(text=text, fg=color)
+
+    def update_path_label(self):
+        self.path_label.configure(text=f"Config: {self.config_path}")
+
+    # ------------------------------------------------------------------
+    # Abas de configuração
+    # ------------------------------------------------------------------
+    def setup_pool_tab(self):
+        f = self.pool_frame
+        c = self.card(f, "Pool")
+        self.pool_url = ttk.Combobox(c, values=list(KNOWN_POOLS), width=44)
+        self.pool_url.set("pool.supportxmr.com:3333")
+        self.pool_url.bind("<<ComboboxSelected>>", self._on_pool_selected)
+        self.row(c, 0, "URL da pool", self.pool_url, "host:porta")
+        self.keepalive_var = tk.BooleanVar(value=True)
+        self.tls_var = tk.BooleanVar(value=False)
+        self.check(c, 1, "Manter conexão ativa (keepalive)", self.keepalive_var)
+        self.check(c, 2, "Usar TLS/SSL (portas 443 normalmente exigem)", self.tls_var)
+
+        c = self.card(f, "Carteira")
+        self.wallet_addr = ttk.Entry(c, font=font_mono(9))
+        self.row(c, 0, "Endereço Monero", self.wallet_addr, sticky=tk.EW)
+        self.wallet_addr.bind("<KeyRelease>", lambda e: self.validate_wallet())
+        self.wallet_addr.bind("<<Paste>>", lambda e: self.root.after(10, self.validate_wallet))
+        self.wallet_status = ttk.Label(c, text="", style="Muted.TLabel")
+        self.wallet_status.grid(row=1, column=1, sticky=tk.W)
+        self.pool_pass = ttk.Entry(c, width=24)
+        self.pool_pass.insert(0, "x")
+        self.row(c, 2, "Senha", self.pool_pass, "normalmente \"x\"")
+        rig = ttk.Frame(c)
+        self.rig_id = ttk.Entry(rig, width=24)
+        self.rig_id.insert(0, default_rig_id())
+        self.rig_id.pack(side=tk.LEFT)
+        ttk.Button(rig, text="Usar nome do PC", padding=(8, 3),
+                   command=lambda: self.set_entry(self.rig_id, default_rig_id())).pack(side=tk.LEFT, padx=(8, 0))
+        self.row(c, 3, "Rig ID", rig, "nome deste PC na pool (um diferente por computador)")
+
+    def setup_cpu_tab(self):
+        f = self.cpu_frame
+        c = self.card(f, "Threads")
+        self.force_threads_var = tk.StringVar(value=str(self.settings.get("threads", "auto")))
+        self.row(c, 0, "Threads de mineração",
+                 ttk.Combobox(c, textvariable=self.force_threads_var, width=8, state="readonly",
+                              values=["auto"] + [str(i) for i in range(1, (os.cpu_count() or 1) + 1)]),
+                 f"enviado como --threads ao iniciar; seu PC tem {os.cpu_count()} threads lógicas")
+        self.threads_var = tk.StringVar(value="100")
+        self.row(c, 1, "Uso de threads (%)",
+                 ttk.Combobox(c, textvariable=self.threads_var, values=["25", "50", "66", "75", "100"], width=8),
+                 "só vale com threads = auto (o XMRig limita pelo cache L3)")
+        self.priority_var = tk.StringVar(value="0")
+        self.row(c, 2, "Prioridade",
+                 ttk.Combobox(c, textvariable=self.priority_var, values=["0", "1", "2", "3", "4", "5"],
+                              width=8, state="readonly"),
+                 "0 = ociosa (o PC continua fluido), 5 = máxima")
+
+        c = self.card(f, "Otimizações")
+        self.asm_var = tk.StringVar(value="auto")
+        self.row(c, 0, "Otimização ASM",
+                 ttk.Combobox(c, textvariable=self.asm_var, values=["auto", "none", "intel", "ryzen", "bulldozer"],
+                              width=12, state="readonly"))
+        self.huge_pages_var = tk.BooleanVar(value=True)
+        self.memory_pool_var = tk.BooleanVar(value=False)
+        self.check(c, 1, "Huge pages (+10–20% de hashrate)", self.huge_pages_var)
+        self.check(c, 2, "Memory pool", self.memory_pool_var)
+
+    def setup_network_tab(self):
+        f = self.net_frame
+        c = self.card(f, "Conexão")
+        self.ip_version_var = tk.StringVar(value="4")
+        self.row(c, 0, "Versão IP",
+                 ttk.Combobox(c, textvariable=self.ip_version_var, values=["0", "4", "6"], width=8, state="readonly"),
+                 "0 = auto, 4 = IPv4, 6 = IPv6")
+        self.dns_ttl = ttk.Entry(c, width=10)
+        self.dns_ttl.insert(0, "30")
+        self.row(c, 1, "DNS TTL (s)", self.dns_ttl)
+        self.retries = ttk.Entry(c, width=10)
+        self.retries.insert(0, "5")
+        self.row(c, 2, "Tentativas de reconexão", self.retries)
+        self.retry_pause = ttk.Entry(c, width=10)
+        self.retry_pause.insert(0, "5")
+        self.row(c, 3, "Pausa entre tentativas (s)", self.retry_pause)
+
+        c = self.card(f, "API HTTP (usada pelo Monitor)")
+        self.api_enabled_var = tk.BooleanVar(value=True)
+        self.check(c, 0, "Ativar API HTTP local", self.api_enabled_var)
+        self.api_port = ttk.Entry(c, width=10)
+        self.api_port.insert(0, str(DEFAULT_API_PORT))
+        self.row(c, 1, "Porta", self.api_port, "escuta só em 127.0.0.1, somente leitura")
+        self.api_token = ttk.Entry(c, width=30, show="•")
+        self.row(c, 2, "Token (opcional)", self.api_token)
+
+    def setup_advanced_tab(self):
+        f = self.adv_frame
+        c = self.card(f, "Geral")
+        self.donate_level = ttk.Entry(c, width=10)
+        self.donate_level.insert(0, "0")
+        self.row(c, 0, "Nível de doação (%)", self.donate_level, "os binários oficiais aplicam no mínimo 1%")
+        self.print_time = ttk.Entry(c, width=10)
+        self.print_time.insert(0, "60")
+        self.row(c, 1, "Intervalo de log (s)", self.print_time)
+
+        c = self.card(f, "Comportamento")
+        self.pause_battery_var = tk.BooleanVar(value=True)
+        self.pause_active_var = tk.BooleanVar(value=False)
+        self.check(c, 0, "Pausar quando estiver na bateria", self.pause_battery_var)
+        self.check(c, 1, "Pausar enquanto o mouse/teclado estiver em uso", self.pause_active_var)
+
+        c = self.card(f, "Console")
+        self.colors_var = tk.BooleanVar(value=True)
+        self.title_var = tk.BooleanVar(value=True)
+        self.check(c, 0, "Cores no terminal", self.colors_var)
+        self.check(c, 1, "Mostrar hashrate no título da janela", self.title_var)
+
+    def setup_preview_tab(self):
+        f = self.preview_frame
+        bar = ttk.Frame(f)
+        bar.pack(fill=tk.X, pady=(10, 6))
+        ttk.Label(bar, text="Conteúdo que será salvo (campos que o GUI não edita são preservados)",
+                  style="Muted.TLabel").pack(side=tk.LEFT)
+        ttk.Button(bar, text="📋  Copiar", command=self.copy_preview).pack(side=tk.RIGHT)
+        ttk.Button(bar, text="🔄  Atualizar", command=self.refresh_preview).pack(side=tk.RIGHT, padx=6)
+
+        wrap = tk.Frame(f, bg=C["border"])
+        wrap.pack(fill=tk.BOTH, expand=True)
+        self.preview_text = tk.Text(wrap, wrap=tk.NONE, bg=C["surface"], fg=C["fg"], insertbackground=C["fg"],
+                                    relief=tk.FLAT, font=font_mono(10), padx=10, pady=8,
+                                    selectbackground=C["blue"])
+        sb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.preview_text.yview)
+        self.preview_text.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 1), pady=1)
+        self.preview_text.pack(fill=tk.BOTH, expand=True, padx=(1, 0), pady=1)
+
+    def _on_tab_changed(self, _event=None):
+        if self.notebook.select() == str(self.preview_frame):
+            self.refresh_preview()
+
+    def _on_pool_selected(self, _event=None):
+        tls = KNOWN_POOLS.get(self.pool_url.get())
+        if tls is not None:
+            self.tls_var.set(tls)
+
+    def validate_wallet(self):
+        addr = self.wallet_addr.get().strip()
+        if not addr:
+            self.wallet_status.configure(text="Informe o endereço da sua carteira", foreground=C["muted"])
+            return False
+        if MONERO_ADDR_RE.match(addr):
+            self.wallet_status.configure(text="✔ Endereço Monero válido", foreground=C["ok"])
+            return True
+        self.wallet_status.configure(text=f"⚠ Formato não reconhecido ({len(addr)} caracteres)",
+                                     foreground=C["warn"])
+        return False
+
+    # ------------------------------------------------------------------
+    # Preferências do GUI (xmrig_control.json)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def load_settings():
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def check_machine(self):
+        """Se a pasta veio de outro PC, volta as threads para auto e troca o Rig ID."""
+        cur = machine_info()
+        saved = self.settings.get("machine")
+        if not self.rig_id.get().strip():
+            self.set_entry(self.rig_id, default_rig_id())
+        if not isinstance(saved, dict):
+            # Primeira vez com este recurso: assume que este é o PC já ajustado
+            self.settings["machine"] = cur
+            self.save_settings()
+            return
+        same_host = saved.get("hostname", "").lower() == cur["hostname"].lower()
+        same_cpu = saved.get("cpu") == cur["cpu"] and saved.get("cores") == cur["cores"]
+        if same_host and same_cpu:
+            return
+
+        changes = []
+        if not same_cpu and self.force_threads_var.get() != "auto":
+            changes.append(f"• Threads: {self.force_threads_var.get()} → auto "
+                           f"(CPU diferente: {cur['cpu']}, {cur['cores']} threads)")
+            self.force_threads_var.set("auto")
+        new_rig = default_rig_id()
+        if not same_host and self.rig_id.get().strip() != new_rig:
+            changes.append(f"• Rig ID: {self.rig_id.get().strip()} → {new_rig}")
+            self.set_entry(self.rig_id, new_rig)
+        self.settings["machine"] = cur
+
+        if changes and self.loaded_config:
+            saved_ok = self.save_config()
+        else:
+            self.save_settings()
+            saved_ok = True
+        if changes:
+            messagebox.showinfo(
+                "Novo computador detectado",
+                f"Esta pasta foi configurada em outro PC ({saved.get('hostname', '?')}).\n"
+                "Ajustei para este computador:\n\n" + "\n".join(changes) +
+                ("" if saved_ok else "\n\n(As mudanças ainda não foram salvas no config.json.)") +
+                "\n\nDica: rode o benchmark para achar o melhor número de threads aqui.")
+            self.set_status("Ajustado para este computador", "ok")
+
+    def save_settings(self):
+        self.settings["threads"] = self.force_threads_var.get()
+        try:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
+                json.dump(self.settings, fh, indent=4)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Geração / leitura de config
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _int(value, name, lo=None, hi=None):
+        try:
+            v = int(str(value).strip())
+        except ValueError:
+            raise ValueError(f"\"{name}\" precisa ser um número inteiro.")
+        if (lo is not None and v < lo) or (hi is not None and v > hi):
+            raise ValueError(f"\"{name}\" deve estar entre {lo} e {hi}.")
+        return v
+
+    def generate_config(self):
+        """Campos controlados pelo GUI. Levanta ValueError com mensagem amigável."""
+        return {
+            "api": {"id": None, "worker-id": None},
+            "http": {
+                "enabled": self.api_enabled_var.get(),
+                "host": "127.0.0.1",
+                "port": self._int(self.api_port.get(), "Porta da API", 1, 65535),
+                "access-token": self.api_token.get().strip() or None,
+                "restricted": True,
+            },
+            "autosave": True,
+            "colors": self.colors_var.get(),
+            "title": self.title_var.get(),
+            "randomx": {
+                "init": -1, "init-avx2": -1, "mode": "auto",
+                "1gb-pages": False, "rdmsr": True, "wrmsr": True,
+                "cache_qos": False, "numa": True, "scratchpad_prefetch_mode": 1,
+            },
+            "cpu": {
+                "enabled": True,
+                "huge-pages": self.huge_pages_var.get(),
+                "huge-pages-jit": False,
+                "max-threads-hint": self._int(self.threads_var.get(), "Uso de threads", 1, 100),
+                "hw-aes": None,
+                "priority": self._int(self.priority_var.get(), "Prioridade", 0, 5),
+                "memory-pool": self.memory_pool_var.get(),
+                "yield": True,
+                "asm": self.asm_var.get(),
+                "argon2-impl": None,
+                # true = XMRig detecta as threads sozinho (respeitando max-threads-hint)
+                "argon2": True,
+                "ghostrider": True,
+                "rx": True,
+                "rx/wow": True,
+                "cn/0": False,
+                "rx/arq": "rx/wow",
+            },
+            "opencl": {"enabled": False},
+            "cuda": {"enabled": False},
+            "donate-level": self._int(self.donate_level.get(), "Nível de doação", 0, 99),
+            "pools": [{
+                "url": self.pool_url.get().strip(),
+                "user": self.wallet_addr.get().strip(),
+                "pass": self.pool_pass.get(),
+                "rig-id": self.rig_id.get().strip() or None,
+                "nicehash": False,
+                "keepalive": self.keepalive_var.get(),
+                "enabled": True,
+                "tls": self.tls_var.get(),
+            }],
+            "retries": self._int(self.retries.get(), "Tentativas de reconexão", 0),
+            "retry-pause": self._int(self.retry_pause.get(), "Pausa entre tentativas", 1),
+            "print-time": self._int(self.print_time.get(), "Intervalo de log", 1),
+            "health-print-time": 60,
+            "dns": {
+                "ip_version": self._int(self.ip_version_var.get(), "Versão IP"),
+                "ttl": self._int(self.dns_ttl.get(), "DNS TTL", 0),
+            },
+            "verbose": 0,
+            "watch": True,
+            "pause-on-battery": self.pause_battery_var.get(),
+            "pause-on-active": self.pause_active_var.get(),
+        }
+
+    def build_full_config(self):
+        return deep_merge(self.loaded_config, self.generate_config())
+
+    def _snapshot(self):
+        return json.dumps(self.generate_config(), sort_keys=True)
+
+    def is_dirty(self):
+        try:
+            return self._snapshot() != self.saved_snapshot
+        except ValueError:
+            return True
+
+    def refresh_preview(self):
+        self.preview_text.delete("1.0", tk.END)
+        try:
+            text = json.dumps(self.build_full_config(), indent=4, ensure_ascii=False)
+        except ValueError as e:
+            text = f"// Erro: {e}"
+        self.preview_text.insert(tk.END, text)
+
+    def copy_preview(self):
+        self.refresh_preview()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.preview_text.get("1.0", tk.END))
+        self.set_status("Config copiada para a área de transferência", "ok")
+
+    def save_config(self, path=None):
+        path = path or self.config_path
+        try:
+            full = self.build_full_config()
+        except ValueError as e:
+            messagebox.showerror("Valor inválido", str(e))
+            return False
+        if not self.validate_wallet() and not messagebox.askyesno(
+                "Carteira", "O endereço da carteira parece inválido.\nSalvar mesmo assim?"):
+            return False
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(full, fh, indent=4, ensure_ascii=False)
+        except OSError as e:
+            messagebox.showerror("Erro ao salvar", str(e))
+            return False
+        self.config_path = path
+        self.loaded_config = full
+        self.saved_snapshot = self._snapshot()
+        self.save_settings()
+        self.update_path_label()
+        running = " — o XMRig recarrega sozinho" if self.xmrig_running() or self.api_online else ""
+        self.set_status(f"Salvo em {os.path.basename(path)}{running}", "ok")
+        return True
+
+    def save_config_as(self):
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json", initialdir=os.path.dirname(self.config_path),
+            initialfile=os.path.basename(self.config_path),
+            filetypes=[("JSON", "*.json"), ("Todos os arquivos", "*.*")])
+        if path:
+            self.save_config(path)
+
+    def load_config(self):
+        path = filedialog.askopenfilename(
+            initialdir=os.path.dirname(self.config_path),
+            filetypes=[("JSON", "*.json"), ("Todos os arquivos", "*.*")])
+        if path:
+            self.load_config_file(path)
+
+    def load_config_file(self, path, quiet=False):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                config = json.load(fh)
+        except (OSError, json.JSONDecodeError) as e:
+            if quiet:
+                self.set_status(f"Não foi possível ler {os.path.basename(path)}: {e}", "err")
+            else:
+                messagebox.showerror("Erro ao carregar", f"{path}\n\n{e}")
+            return
+
+        pools = config.get("pools") or []
+        if pools:
+            pool = pools[0]
+            self.pool_url.set(pool.get("url", ""))
+            self.set_entry(self.wallet_addr, pool.get("user", ""))
+            self.set_entry(self.pool_pass, pool.get("pass", ""))
+            self.set_entry(self.rig_id, pool.get("rig-id", ""))
+            self.keepalive_var.set(bool(pool.get("keepalive", True)))
+            self.tls_var.set(bool(pool.get("tls", False)))
+
+        cpu = config.get("cpu", {})
+        self.threads_var.set(str(cpu.get("max-threads-hint", 100)))
+        self.huge_pages_var.set(bool(cpu.get("huge-pages", True)))
+        self.asm_var.set(str(cpu.get("asm", "auto")).lower() if cpu.get("asm") not in (True, None) else "auto")
+        self.priority_var.set(str(cpu.get("priority") or 0))
+        self.memory_pool_var.set(bool(cpu.get("memory-pool", False)))
+
+        dns = config.get("dns", {})
+        self.ip_version_var.set(str(dns.get("ip_version", 4)))
+        self.set_entry(self.dns_ttl, dns.get("ttl", 30))
+
+        http = config.get("http", {})
+        self.api_enabled_var.set(bool(http.get("enabled", False)))
+        self.set_entry(self.api_port, http.get("port") or DEFAULT_API_PORT)
+        self.set_entry(self.api_token, http.get("access-token") or "")
+
+        self.set_entry(self.retries, config.get("retries", 5))
+        self.set_entry(self.retry_pause, config.get("retry-pause", 5))
+        self.set_entry(self.donate_level, config.get("donate-level", 0))
+        self.set_entry(self.print_time, config.get("print-time", 60))
+        self.pause_battery_var.set(bool(config.get("pause-on-battery", True)))
+        self.pause_active_var.set(bool(config.get("pause-on-active", False)))
+        self.colors_var.set(bool(config.get("colors", True)))
+        self.title_var.set(bool(config.get("title", True)))
+
+        self.loaded_config = config
+        self.config_path = path
+        try:
+            self.saved_snapshot = self._snapshot()
+        except ValueError:
+            self.saved_snapshot = None
+        self.update_path_label()
+        self.validate_wallet()
+        self.set_status(f"Config carregada: {os.path.basename(path)}", "ok")
+
+    # ------------------------------------------------------------------
+    # Execução do XMRig
+    # ------------------------------------------------------------------
+    def xmrig_running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def run_xmrig(self):
+        if self.xmrig_running():
+            self.set_status("O XMRig já está rodando", "warn")
+            return
+        if self.api_online:
+            messagebox.showinfo("XMRig", "Já existe um XMRig rodando (aberto fora deste programa).")
+            return
+
+        exe = DEFAULT_EXE
+        if not os.path.exists(exe):
+            if not IS_WINDOWS and os.path.exists(os.path.join(BASE_DIR, "setup_linux.sh")):
+                if not messagebox.askyesno(
+                        "XMRig não instalado",
+                        "O executável do XMRig para Linux não está nesta pasta.\n"
+                        "Instale rodando no terminal:\n\n    bash setup_linux.sh\n\n"
+                        "Quer selecionar um executável manualmente?"):
+                    return
+            exe = filedialog.askopenfilename(
+                title=f"Selecione o {EXE_NAME}",
+                filetypes=[("Executável", "*.exe")] if IS_WINDOWS else [("Todos os arquivos", "*")])
+            if not exe:
+                return
+
+        if self.is_dirty() or not os.path.exists(self.config_path):
+            ans = messagebox.askyesnocancel(
+                "Alterações não salvas",
+                f"Salvar as alterações em {os.path.basename(self.config_path)} antes de iniciar?")
+            if ans is None:
+                return
+            if ans and not self.save_config():
+                return
+
+        args = [exe, "-c", self.config_path]
+        threads = self.force_threads_var.get()
+        if threads.isdigit():
+            # Neste CPU o XMRig ignora listas de threads do config acima de 2; só o --threads vale
+            args.append(f"--threads={threads}")
+        self.save_settings()
+
+        try:
+            if IS_WINDOWS:
+                # Abre no próprio console do Windows
+                self.proc = subprocess.Popen(args, cwd=os.path.dirname(exe),
+                                             creationflags=subprocess.CREATE_NEW_CONSOLE)
+            else:
+                # Linux: roda em segundo plano e a saída vai para xmrig.log (aba Log)
+                open(LOG_FILE, "w").close()
+                args += ["--no-color", f"--log-file={LOG_FILE}"]
+                self.proc = subprocess.Popen(args, cwd=os.path.dirname(exe), start_new_session=True,
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL)
+        except OSError as e:
+            messagebox.showerror("Erro ao iniciar", str(e))
+            return
+
+        self.set_header_state("● Iniciando…", C["warn"])
+        self.set_status(f"XMRig iniciado (PID {self.proc.pid})", "ok")
+        self._refresh_buttons()
+        if self.api_enabled_var.get():
+            self.notebook.select(self.monitor_frame)
+            self.root.after(1500, self.start_monitor)
+
+    def stop_xmrig(self):
+        if self.xmrig_running():
+            self.proc.terminate()
+            self.set_status("Encerrando o XMRig…", "info")
+            return
+        if self.api_online and messagebox.askyesno(
+                "Parar XMRig", "Este XMRig foi aberto fora deste programa.\n"
+                               f"Encerrar todos os processos {EXE_NAME}?"):
+            if IS_WINDOWS:
+                cmd = ["taskkill", "/IM", EXE_NAME, "/F"]
+                result = subprocess.run(cmd, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                result = subprocess.run(["pkill", "-TERM", "-x", "xmrig"], capture_output=True)
+            if result.returncode == 0:
+                self.set_status("XMRig encerrado", "info")
+            else:
+                # Ex.: no Linux um XMRig iniciado com sudo não pode ser encerrado por usuário comum
+                self.set_status("Não foi possível encerrar o XMRig (iniciado como administrador/root?)", "err")
+
+    def _watch_process(self):
+        if self.proc is not None:
+            code = self.proc.poll()
+            if code is not None:
+                self.proc = None
+                self.set_status(f"XMRig encerrou (código {code})", "warn" if code else "info")
+                if not self.api_online:
+                    self.set_header_state("● Parado", C["muted"])
+                    self.hdr_hashrate.configure(text="")
+        self._refresh_buttons()
+        self.root.after(1000, self._watch_process)
+
+    def _refresh_buttons(self):
+        running = self.xmrig_running() or self.api_online
+        self.run_btn.state(["disabled"] if running else ["!disabled"])
+        self.stop_btn.state(["!disabled"] if running else ["disabled"])
+
+    def on_close(self):
+        if self.is_dirty():
+            ans = messagebox.askyesnocancel("Sair", "Há alterações não salvas. Salvar antes de sair?")
+            if ans is None:
+                return
+            if ans and not self.save_config():
+                return
+        if self.xmrig_running():
+            ans = messagebox.askyesnocancel("Sair", "O XMRig ainda está rodando.\nEncerrá-lo também?")
+            if ans is None:
+                return
+            if ans:
+                self.proc.terminate()
+        self.monitoring = False
+        self.root.destroy()
+
+    # ------------------------------------------------------------------
+    # Log (Linux): mostra o xmrig.log do XMRig iniciado pelo GUI
+    # ------------------------------------------------------------------
+    def setup_log_tab(self):
+        f = self.log_frame
+        bar = ttk.Frame(f)
+        bar.pack(fill=tk.X, pady=(10, 6))
+        ttk.Label(bar, text=f"Saída do XMRig iniciado por aqui ({os.path.basename(LOG_FILE)}). "
+                            "Para o MSR mod, inicie pelo terminal com: sudo ./start.sh",
+                  style="Muted.TLabel").pack(side=tk.LEFT)
+        self.log_autoscroll = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="Rolar automaticamente", variable=self.log_autoscroll).pack(side=tk.RIGHT)
+
+        wrap = tk.Frame(f, bg=C["border"])
+        wrap.pack(fill=tk.BOTH, expand=True)
+        self.log_text = tk.Text(wrap, wrap=tk.NONE, bg=C["surface"], fg=C["fg"], relief=tk.FLAT,
+                                font=font_mono(9), padx=10, pady=8, selectbackground=C["blue"],
+                                state=tk.DISABLED)
+        sb = ttk.Scrollbar(wrap, orient=tk.VERTICAL, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 1), pady=1)
+        self.log_text.pack(fill=tk.BOTH, expand=True, padx=(1, 0), pady=1)
+        self._log_pos = 0
+        self._poll_log()
+
+    def _poll_log(self):
+        try:
+            if os.path.exists(LOG_FILE):
+                size = os.path.getsize(LOG_FILE)
+                if size < self._log_pos:  # arquivo recriado (novo início)
+                    self._log_pos = 0
+                    self._log_set("")
+                if self._log_pos == 0 and size > 256 * 1024:
+                    self._log_pos = size - 256 * 1024  # abre só o final de logs grandes
+                if size > self._log_pos:
+                    with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as fh:
+                        fh.seek(self._log_pos)
+                        data = fh.read()
+                        self._log_pos = fh.tell()
+                    self._log_append(data)
+        except OSError:
+            pass
+        self.root.after(1000, self._poll_log)
+
+    def _log_set(self, text):
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.delete("1.0", tk.END)
+        self.log_text.insert(tk.END, text)
+        self.log_text.configure(state=tk.DISABLED)
+
+    def _log_append(self, text):
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.insert(tk.END, text)
+        lines = int(self.log_text.index("end-1c").split(".")[0])
+        if lines > 3000:
+            self.log_text.delete("1.0", f"{lines - 3000}.0")
+        self.log_text.configure(state=tk.DISABLED)
+        if self.log_autoscroll.get():
+            self.log_text.see(tk.END)
+
+    # ------------------------------------------------------------------
+    # Monitor em tempo real (API HTTP do XMRig: /2/summary e /2/backends)
+    # ------------------------------------------------------------------
+    def setup_monitor_tab(self):
+        f = self.monitor_frame
+        self.monitoring = False
+        self._mon_gen = 0
+        self._fetch_busy = False
+        self._api_queue = queue.Queue()
+        self.hr_samples = deque(maxlen=CHART_SAMPLES)
+
+        top = ttk.Frame(f)
+        top.pack(fill=tk.X, pady=(10, 0))
+        self.monitor_btn = ttk.Button(top, text="▶  Iniciar monitoramento", command=self.toggle_monitor)
+        self.monitor_btn.pack(side=tk.LEFT)
+        ttk.Label(top, text="Atualizar a cada (s)").pack(side=tk.LEFT, padx=(16, 6))
+        self.poll_interval_var = tk.StringVar(value="2")
+        ttk.Combobox(top, textvariable=self.poll_interval_var, values=["1", "2", "5", "10"],
+                     width=4, state="readonly").pack(side=tk.LEFT)
+        self.monitor_status = ttk.Label(top, text="⏹ Parado", style="Muted.TLabel")
+        self.monitor_status.pack(side=tk.RIGHT)
+
+        hero = ttk.Frame(f)
+        hero.pack(fill=tk.X, pady=(8, 0))
+        self.hr_big = tk.Label(hero, text="-- H/s", font=font_mono(32, "bold"), bg=C["bg"], fg=C["accent"])
+        self.hr_big.pack()
+        ttk.Label(hero, text="hashrate atual (média de 10s)", style="Muted.TLabel").pack()
+
+        c = self.card(f, "Estatísticas")
+        fields = [
+            ("hr60", "Média 60s"), ("hr15m", "Média 15m"), ("hrmax", "Máximo"),
+            ("shares", "Shares aceitas"), ("rejected", "Rejeitadas"), ("diff", "Dificuldade"),
+            ("pool", "Pool"), ("ping", "Ping"), ("conn_up", "Conectado há"),
+            ("algo", "Algoritmo"), ("hugepages", "Huge pages"), ("uptime", "Rodando há"),
+        ]
+        self.stat_labels = {}
+        for i, (key, title) in enumerate(fields):
+            r, col = divmod(i, 3)
+            cell = ttk.Frame(c)
+            cell.grid(row=r, column=col, sticky=tk.W, padx=(0, 24), pady=3)
+            ttk.Label(cell, text=title, style="Muted.TLabel").pack(side=tk.LEFT)
+            lbl = ttk.Label(cell, text="--", style="Value.TLabel")
+            lbl.pack(side=tk.LEFT, padx=(8, 0))
+            self.stat_labels[key] = lbl
+        for col in range(3):
+            c.columnconfigure(col, weight=1, uniform="stats")
+
+        bottom = ttk.Frame(f)
+        bottom.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
+        bottom.columnconfigure(0, weight=3)
+        bottom.columnconfigure(1, weight=2)
+        bottom.rowconfigure(0, weight=1)
+
+        chart_card = ttk.LabelFrame(bottom, text="  Histórico  ", padding=8)
+        chart_card.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 8))
+        self.chart = tk.Canvas(chart_card, height=170, bg=C["surface"], highlightthickness=0)
+        self.chart.pack(fill=tk.BOTH, expand=True)
+        self.chart.bind("<Configure>", lambda e: self.draw_chart())
+
+        thr_card = ttk.LabelFrame(bottom, text="  Threads da CPU  ", padding=8)
+        thr_card.grid(row=0, column=1, sticky=tk.NSEW)
+        cols = ("thread", "cpu", "hr10", "hr60")
+        self.thread_tree = ttk.Treeview(thr_card, columns=cols, show="headings", height=6)
+        for col, title, w in [("thread", "#", 40), ("cpu", "CPU", 50), ("hr10", "10s", 100), ("hr60", "60s", 100)]:
+            self.thread_tree.heading(col, text=title)
+            self.thread_tree.column(col, width=w, minwidth=w, anchor=tk.CENTER, stretch=col.startswith("hr"))
+        self.thread_tree.pack(fill=tk.BOTH, expand=True)
+
+    def api_base_url(self):
+        return f"http://127.0.0.1:{self._int(self.api_port.get(), 'Porta da API', 1, 65535)}"
+
+    def toggle_monitor(self):
+        if self.monitoring:
+            self.stop_monitor()
+        else:
+            self.start_monitor()
+
+    def start_monitor(self):
+        if self.monitoring:
+            return
+        try:
+            self.api_base_url()
+        except ValueError as e:
+            messagebox.showerror("Monitor", f"{e}\n(aba Rede)")
+            return
+        self.monitoring = True
+        self._mon_gen += 1
+        self.hr_samples.clear()
+        self.draw_chart()
+        self.monitor_btn.configure(text="⏸  Pausar monitoramento")
+        self.monitor_status.configure(text="⏳ Conectando…", foreground=C["muted"])
+        self._monitor_tick(self._mon_gen)
+        self._drain_api_queue(self._mon_gen)
+
+    def stop_monitor(self):
+        self.monitoring = False
+        self._mon_gen += 1
+        self.api_online = False
+        self.monitor_btn.configure(text="▶  Iniciar monitoramento")
+        self.monitor_status.configure(text="⏹ Parado", foreground=C["muted"])
+        if not self.xmrig_running():
+            self.set_header_state("● Parado", C["muted"])
+            self.hdr_hashrate.configure(text="")
+
+    def _monitor_tick(self, gen):
+        if not self.monitoring or gen != self._mon_gen:
+            return
+        if not self._fetch_busy:
+            self._fetch_busy = True
+            try:
+                base = self.api_base_url()
+            except ValueError:
+                base = f"http://127.0.0.1:{DEFAULT_API_PORT}"
+            threading.Thread(target=self._fetch_api, args=(base, self.api_token.get().strip()),
+                             daemon=True).start()
+        try:
+            interval = max(1.0, float(self.poll_interval_var.get()))
+        except ValueError:
+            interval = 2.0
+        self.root.after(int(interval * 1000), lambda: self._monitor_tick(gen))
+
+    def _fetch_api(self, base, token):
+        # Thread separada: não toca na UI, só coloca o resultado na fila
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            summary = self._get_json(base + "/2/summary", headers)
+            try:
+                backends = self._get_json(base + "/2/backends", headers)
+            except Exception:
+                backends = []
+            self._api_queue.put(("ok", summary, backends))
+        except Exception as e:
+            self._api_queue.put(("err", e, None))
+        finally:
+            self._fetch_busy = False
+
+    @staticmethod
+    def _get_json(url, headers):
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _drain_api_queue(self, gen):
+        if gen != self._mon_gen:
+            return
+        try:
+            while True:
+                status, a, b = self._api_queue.get_nowait()
+                if not self.monitoring:
+                    continue
+                if status == "ok":
+                    self.update_monitor(a, b)
+                else:
+                    self.show_monitor_error(a)
+        except queue.Empty:
+            pass
+        if self.monitoring:
+            self.root.after(200, lambda: self._drain_api_queue(gen))
+
+    def show_monitor_error(self, err):
+        was_online = self.api_online
+        self.api_online = False
+        msg = str(getattr(err, "reason", err))
+        if getattr(err, "code", None) == 401:
+            msg = "token da API incorreto"
+        elif "10061" in msg or "refused" in msg.lower():
+            msg = "XMRig não está rodando ou API desativada"
+        self.monitor_status.configure(text=f"● {msg}", foreground=C["muted"] if "não está" in msg else C["err"])
+        if self.xmrig_running():
+            self.set_header_state("● Iniciando…", C["warn"])
+        else:
+            self.set_header_state("● Parado", C["muted"])
+            self.hdr_hashrate.configure(text="")
+        if was_online:
+            self.hr_big.configure(text="-- H/s")
+        self._refresh_buttons()
+
+    def update_monitor(self, summary, backends):
+        self.api_online = True
+        hr = summary.get("hashrate", {}) or {}
+        total = (hr.get("total") or []) + [None, None, None]
+        results = summary.get("results", {}) or {}
+        conn = summary.get("connection", {}) or {}
+
+        self.hr_big.configure(text=fmt_hashrate(total[0]))
+        self.hdr_hashrate.configure(text=fmt_hashrate(total[0]))
+        L = self.stat_labels
+        L["hr60"].configure(text=fmt_hashrate(total[1]))
+        L["hr15m"].configure(text=fmt_hashrate(total[2]))
+        L["hrmax"].configure(text=fmt_hashrate(hr.get("highest")))
+
+        good = results.get("shares_good", 0)
+        tot = results.get("shares_total", 0)
+        pct = f" ({good / tot * 100:.1f}%)" if tot else ""
+        L["shares"].configure(text=f"{good}/{tot}{pct}")
+        L["rejected"].configure(text=str(conn.get("rejected", tot - good)))
+        L["diff"].configure(text=f"{results.get('diff_current', 0):,}".replace(",", "."))
+        L["pool"].configure(text=conn.get("pool") or "--")
+        L["ping"].configure(text=f"{conn.get('ping')} ms" if conn.get("ping") else "--")
+        L["conn_up"].configure(text=fmt_duration(conn.get("uptime")))
+        L["algo"].configure(text=summary.get("algo") or "--")
+        hp = summary.get("hugepages")
+        if isinstance(hp, list) and len(hp) == 2 and hp[1]:
+            L["hugepages"].configure(text=f"{hp[0] / hp[1] * 100:.0f}%")
+        else:
+            L["hugepages"].configure(text=str(hp) if hp is not None else "--")
+        L["uptime"].configure(text=fmt_duration(summary.get("uptime")))
+
+        if summary.get("paused"):
+            self.monitor_status.configure(text="⏸ XMRig pausado (bateria/atividade)", foreground=C["warn"])
+            self.set_header_state("⏸ Pausado", C["warn"])
+        else:
+            who = summary.get("worker_id") or ""
+            self.monitor_status.configure(text=f"● Online — {who} · v{summary.get('version', '?')}",
+                                          foreground=C["ok"])
+            self.set_header_state("● Minerando", C["ok"])
+
+        self.hr_samples.append(total[0] or 0.0)
+        self.draw_chart()
+
+        self.thread_tree.delete(*self.thread_tree.get_children())
+        for backend in backends or []:
+            if backend.get("type") != "cpu" or not backend.get("enabled", True):
+                continue
+            for i, t in enumerate(backend.get("threads", [])):
+                thr = (t.get("hashrate") or []) + [None, None, None]
+                aff = t.get("affinity")
+                self.thread_tree.insert("", tk.END, values=(
+                    i, aff if aff is not None and aff >= 0 else "auto",
+                    fmt_hashrate(thr[0]), fmt_hashrate(thr[1]),
+                ))
+        self._refresh_buttons()
+
+    def draw_chart(self):
+        c = self.chart
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 50 or h < 50:
+            return
+        pad_l, pad_r, pad_t, pad_b = 72, 12, 12, 22
+        pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
+        samples = list(self.hr_samples)
+        top = max(samples) * 1.15 if samples and max(samples) > 0 else 1.0
+
+        for i in range(5):
+            y = pad_t + ph * i / 4
+            c.create_line(pad_l, y, w - pad_r, y, fill=C["border"], dash=(2, 4) if i < 4 else None)
+            if samples:
+                c.create_text(pad_l - 6, y, text=fmt_hashrate(top * (4 - i) / 4), anchor=tk.E,
+                              fill=C["muted"], font=font_mono(8))
+
+        if not samples:
+            c.create_text(w / 2, h / 2, text="Aguardando dados do XMRig…", fill=C["muted"], font=font_ui(10))
+            return
+
+        step = pw / max(CHART_SAMPLES - 1, 1)
+        x0 = pad_l + pw - step * (len(samples) - 1)
+        pts = []
+        for i, v in enumerate(samples):
+            pts += [x0 + step * i, pad_t + ph - (v / top) * ph]
+        if len(pts) >= 4:
+            c.create_polygon([pts[0], pad_t + ph] + pts + [pts[-2], pad_t + ph], fill=C["accent_fill"], outline="")
+            c.create_line(pts, fill=C["accent"], width=2, smooth=True)
+        c.create_oval(pts[-2] - 4, pts[-1] - 4, pts[-2] + 4, pts[-1] + 4, fill=C["accent"], outline=C["surface"])
+
+        try:
+            interval = float(self.poll_interval_var.get())
+        except ValueError:
+            interval = 2.0
+        span = int(interval * (CHART_SAMPLES - 1))
+        c.create_text(pad_l, h - 4, text=f"-{span // 60} min" if span >= 60 else f"-{span}s",
+                      anchor=tk.SW, fill=C["muted"], font=font_mono(8))
+        c.create_text(w - pad_r, h - 4, text="agora", anchor=tk.SE, fill=C["muted"], font=font_mono(8))
+
+
+def main():
+    try:  # texto nítido em telas com escala > 100%
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+    root = tk.Tk()
+    XMRigConfigGUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        log = os.path.join(BASE_DIR, "xmrig_config_gui_error.log")
+        with open(log, "w", encoding="utf-8") as fh:
+            traceback.print_exc(file=fh)
+        try:
+            messagebox.showerror("XMRig Control", f"Erro inesperado. Detalhes em:\n{log}")
+        except Exception:
+            pass
+        raise

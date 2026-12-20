@@ -1,0 +1,31 @@
+# ---- Dados pessoais / desta máquina (NUNCA versionar) ----
+# config.json: contém o endereço da sua carteira (o repositório traz o config.example.json)
+/config.json
+# xmrig_control.json: nome do PC, modelo do CPU e threads escolhidas
+/xmrig_control.json
+/monero.hash.txt
+# Atalhos têm caminhos absolutos deste PC (recrie com "Criar atalhos.bat")
+*.lnk
+*.log
+
+# ---- Binários e arquivos do pacote oficial do XMRig (baixados pelos instaladores) ----
+/xmrig.exe
+/xmrig
+/WinRing0x64.sys
+/xmrig-*.zip
+/xmrig-*.tar.gz
+/SHA256SUMS
+/SHA256SUMS.sig
+/benchmark_1M.cmd
+/benchmark_10M.cmd
+/pool_mine_example.cmd
+/rtm_ghostrider_example.cmd
+/solo_mine_example.cmd
+/topology.xml
+
+# ---- Python / sistema ----
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+desktop.ini
