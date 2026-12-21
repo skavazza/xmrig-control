@@ -10,16 +10,21 @@ import os
 import platform
 import queue
 import re
+import secrets
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import traceback
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -58,6 +63,18 @@ AUTOSTART_DESKTOP = os.path.join(os.path.expanduser("~"), ".config", "autostart"
 SCHEDULE_TICK_MS = 15000
 TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 WEEKDAYS = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]  # datetime.weekday(): 0 = segunda
+
+# Cluster: monitorar outros PCs pela API HTTP do XMRig (via Tailscale ou rede local)
+CLUSTER_REFRESH_S = 5
+TAILSCALE_CIDR = "100.64.0.0/10"       # faixa de IPs que o Tailscale distribui
+TAILSCALE_DOWNLOAD = "https://tailscale.com/download"
+FW_RULE_NAME = "XMRig-Control-API"     # regra de entrada no Windows Firewall
+LAN_CIDRS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+EXPOSE_LABELS = {
+    "local": "Somente este PC",
+    "tailscale": "Tailscale (recomendado)",
+    "lan": "Rede local",
+}
 
 C = {
     "bg": "#1e1e1e",
@@ -325,6 +342,124 @@ def schedule_next_change(sch, now):
     return None
 
 
+# ----------------------------------------------------------------------
+# Cluster: Tailscale, API remota do XMRig e firewall
+# ----------------------------------------------------------------------
+def run_quiet(args, timeout=15):
+    kw = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else {}
+    return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout, **kw)
+
+
+def tailscale_exe():
+    exe = shutil.which("tailscale")
+    if exe:
+        return exe
+    if IS_WINDOWS:
+        for env in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(env)
+            path = os.path.join(base, "Tailscale", "tailscale.exe") if base else ""
+            if path and os.path.exists(path):
+                return path
+    return None
+
+
+def tailscale_status():
+    """(este_pc, outros_pcs) do Tailscale. Levanta RuntimeError com mensagem amigável."""
+    exe = tailscale_exe()
+    if not exe:
+        raise RuntimeError("Tailscale não está instalado")
+    r = run_quiet([exe, "status", "--json"])
+    try:
+        data = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        lines = (r.stderr or r.stdout or "").strip().splitlines()
+        raise RuntimeError(lines[0] if lines else "o comando tailscale status falhou")
+    state = data.get("BackendState")
+    if state and state != "Running":
+        raise RuntimeError(f"Tailscale desconectado ({state})")
+
+    def node(n):
+        ips = n.get("TailscaleIPs") or []
+        ip = next((i for i in ips if "." in i), ips[0] if ips else None)  # prefere IPv4
+        name = n.get("HostName") or (n.get("DNSName") or "").split(".")[0] or ip
+        return {"name": name, "ip": ip, "online": bool(n.get("Online")), "os": n.get("OS", "")}
+
+    peers = [node(p) for p in (data.get("Peer") or {}).values()]
+    return node(data.get("Self") or {}), [p for p in peers if p["ip"]]
+
+
+def api_request(host, port, path, token, payload=None, timeout=3):
+    """GET (ou POST com payload) na API HTTP de um XMRig."""
+    h = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"http://{h}:{port}{path}", data=body, headers=headers,
+                                 method="POST" if body is not None else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8") or "null")
+
+
+def api_error_text(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return {401: "token incorreto",
+                403: "controle remoto desligado nesse PC"}.get(e.code, f"erro HTTP {e.code}")
+    reason = getattr(e, "reason", e)
+    text = str(reason)
+    if isinstance(reason, (socket.timeout, TimeoutError)) or "timed out" in text.lower():
+        return "sem resposta (PC desligado ou firewall)"
+    if "10061" in text or "refused" in text.lower():
+        return "XMRig parado ou API fechada"
+    if "11001" in text or "getaddrinfo" in text or "Name or service" in text:
+        return "endereço não encontrado"
+    return text
+
+
+def estimate_daily_xmr(hr, net, fee):
+    """XMR/dia: fração do hashrate da rede x recompensa x 720 blocos/dia, menos a taxa da pool."""
+    if not hr or not net or not net.get("difficulty") or not net.get("value"):
+        return None
+    return hr / (net["difficulty"] / 120) * (net["value"] / ATOMIC) * 720 * (1 - fee)
+
+
+def firewall_rule_exists_windows():
+    r = run_quiet(["netsh", "advfirewall", "firewall", "show", "rule", f"name={FW_RULE_NAME}"])
+    return r.returncode == 0
+
+
+def firewall_apply_windows(mode, port, exe):
+    """Cria (ou remove, no modo local) a regra de entrada. Pede administrador (UAC).
+    A regra vale só para o xmrig.exe, nesta porta e vinda do Tailscale ou da sub-rede local."""
+    delete = f'netsh advfirewall firewall delete rule name="{FW_RULE_NAME}"'
+    if mode == "local":
+        cmd = delete
+    else:
+        remote = TAILSCALE_CIDR if mode == "tailscale" else "LocalSubnet"
+        cmd = (f'{delete} >nul 2>&1 & netsh advfirewall firewall add rule name="{FW_RULE_NAME}" '
+               f'dir=in action=allow protocol=TCP localport={port} remoteip={remote} '
+               f'program="{exe}" profile=any enable=yes')
+    import ctypes
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", f'/s /c "{cmd}"', None, 0)
+    return rc > 32  # <= 32: o usuário recusou o UAC ou houve erro
+
+
+def firewall_script_linux(mode, port):
+    """Comandos do ufw (como texto de shell) para liberar a porta da API."""
+    p = str(port)
+    rules = [["in", "on", "tailscale0", "to", "any", "port", p, "proto", "tcp"]]
+    rules += [["from", net, "to", "any", "port", p, "proto", "tcp"] for net in LAN_CIDRS]
+    # Sempre limpa as regras antigas desta porta antes de criar as do modo escolhido
+    cmds = [shlex.join(["ufw", "delete", "allow", *r]) + " >/dev/null 2>&1 || true" for r in rules]
+    keep = rules[:1] if mode == "tailscale" else rules[1:] if mode == "lan" else []
+    cmds += [shlex.join(["ufw", "allow", *r]) for r in keep]
+    return "; ".join(cmds)
+
+
 class XMRigConfigGUI:
     def __init__(self, root, start_hidden=False):
         self.root = root
@@ -477,6 +612,7 @@ class XMRigConfigGUI:
         tabs = [
             ("monitor_frame", "  📈  Monitor  ", self.setup_monitor_tab),
             ("earn_frame", "  💰  Ganhos  ", self.setup_earnings_tab),
+            ("cluster_frame", "  🖥  Cluster  ", self.setup_cluster_tab),
             ("auto_frame", "  ⏰  Automação  ", self.setup_automation_tab),
             ("pool_frame", "  🌐  Pool  ", self.setup_pool_tab),
             ("cpu_frame", "  ⚙️  CPU  ", self.setup_cpu_tab),
@@ -489,7 +625,7 @@ class XMRigConfigGUI:
         for attr, title, builder in tabs:
             frame = ttk.Frame(self.notebook, padding=(12, 6, 12, 12))
             setattr(self, attr, frame)
-            self.notebook.add(frame, text=" ".join(title.split()))  # compacto: 9 abas cabem na janela
+            self.notebook.add(frame, text=" ".join(title.split()))  # compacto: todas as abas cabem na janela
             builder()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
@@ -653,9 +789,9 @@ class XMRigConfigGUI:
         self.check(c, 0, "Ativar API HTTP local", self.api_enabled_var)
         self.api_port = ttk.Entry(c, width=10)
         self.api_port.insert(0, str(DEFAULT_API_PORT))
-        self.row(c, 1, "Porta", self.api_port, "escuta só em 127.0.0.1, somente leitura")
+        self.row(c, 1, "Porta", self.api_port, "acesso por outros PCs: aba Cluster")
         self.api_token = ttk.Entry(c, width=30, show="•")
-        self.row(c, 2, "Token (opcional)", self.api_token)
+        self.row(c, 2, "Token", self.api_token, "obrigatório para acesso pela rede")
 
     def setup_advanced_tab(self):
         f = self.adv_frame
@@ -704,6 +840,8 @@ class XMRigConfigGUI:
             self.refresh_preview()
         elif current == str(self.earn_frame) and time.time() - self._earn_last > EARN_REFRESH_S:
             self.refresh_earnings()
+        elif current == str(self.cluster_frame):
+            self.refresh_cluster()
 
     def _on_pool_selected(self, _event=None):
         tls = KNOWN_POOLS.get(self.pool_url.get())
@@ -786,6 +924,8 @@ class XMRigConfigGUI:
             self.settings["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
             self.settings["close_to_tray"] = bool(self.close_to_tray_var.get())
             self.settings["autostart_mine"] = bool(self.autostart_mine_var.get())
+        if hasattr(self, "cluster_nodes"):
+            self.settings["cluster"] = {"expose": self.expose_mode(), "nodes": self.cluster_nodes}
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
                 json.dump(self.settings, fh, indent=4)
@@ -807,14 +947,21 @@ class XMRigConfigGUI:
 
     def generate_config(self):
         """Campos controlados pelo GUI. Levanta ValueError com mensagem amigável."""
+        token = self.api_token.get().strip()
+        expose = self.expose_mode()
+        if expose != "local" and self.api_enabled_var.get() and not token:
+            raise ValueError("Para outros PCs acessarem a API (aba Cluster), defina um token "
+                             "na aba Rede ou clique em \"Gerar token\" na aba Cluster.")
         return {
             "api": {"id": None, "worker-id": None},
             "http": {
                 "enabled": self.api_enabled_var.get(),
-                "host": "127.0.0.1",
+                # Rede: escuta em todas as interfaces; quem entra é decidido pelo firewall + token
+                "host": "127.0.0.1" if expose == "local" else "0.0.0.0",
                 "port": self._int(self.api_port.get(), "Porta da API", 1, 65535),
-                "access-token": self.api_token.get().strip() or None,
-                "restricted": True,
+                "access-token": token or None,
+                # false = aceita pausar/retomar (e alterar o config) de quem tem o token
+                "restricted": expose == "local" or not self.remote_ctrl_var.get(),
             },
             "autosave": True,
             "colors": self.colors_var.get(),
@@ -972,6 +1119,13 @@ class XMRigConfigGUI:
         self.api_enabled_var.set(bool(http.get("enabled", False)))
         self.set_entry(self.api_port, http.get("port") or DEFAULT_API_PORT)
         self.set_entry(self.api_token, http.get("access-token") or "")
+        if str(http.get("host") or "127.0.0.1") in ("127.0.0.1", "localhost", "::1"):
+            mode = "local"
+        else:
+            mode = (self.settings.get("cluster") or {}).get("expose")
+            mode = mode if mode in ("tailscale", "lan") else "tailscale"
+        self.set_expose(mode)
+        self.remote_ctrl_var.set(not http.get("restricted", True))
 
         self.set_entry(self.retries, config.get("retries", 5))
         self.set_entry(self.retry_pause, config.get("retry-pause", 5))
@@ -990,6 +1144,7 @@ class XMRigConfigGUI:
             self.saved_snapshot = None
         self.update_path_label()
         self.validate_wallet()
+        self.save_settings()  # guarda o modo de acesso da API lido do config
         self.set_status(f"Config carregada: {os.path.basename(path)}", "ok")
 
     # ------------------------------------------------------------------
@@ -1414,6 +1569,7 @@ class XMRigConfigGUI:
     def setup_earnings_tab(self):
         f = self.earn_frame
         self._earn_last = 0.0
+        self._earn_ctx = None
         self._earn_busy = False
         self._earn_queue = queue.Queue()
 
@@ -1586,10 +1742,9 @@ class XMRigConfigGUI:
         # Usa a média local do XMRig (mais estável); sem ela, o hashrate que a pool enxerga.
         net = d.get("network") or {}
         hr, src = (self.local_hr, "média do XMRig neste PC") if self.local_hr else (st.get("hash"), "hashrate visto pela pool")
-        daily = None
-        if hr and net.get("difficulty") and net.get("value"):
-            fee = float(cfg.get("pplns_fee", 0.6)) / 100
-            daily = hr / (net["difficulty"] / 120) * (net["value"] / ATOMIC) * 720 * (1 - fee)
+        fee = float(cfg.get("pplns_fee") or 0.6) / 100
+        self._earn_ctx = {"net": net, "fee": fee, "brl": brl}  # usado na estimativa da aba Cluster
+        daily = estimate_daily_xmr(hr, net, fee)
         if daily:
             L["daily"].configure(text=f"{fmt_xmr(round(daily, 8))} XMR" + (f" ({fiat(daily)})" if brl else ""))
             L["monthly"].configure(text=f"{fmt_xmr(round(daily * 30, 8))} XMR" + (f" ({fiat(daily * 30)})" if brl else ""))
@@ -1625,6 +1780,513 @@ class XMRigConfigGUI:
                                                           (tx[:10] + "…") if len(tx) > 10 else tx or "--"))
         if not payments:
             self.earn_payments.insert("", tk.END, values=("nenhum ainda", "", ""))
+
+    # ------------------------------------------------------------------
+    # Cluster: vários PCs minerando para a mesma carteira, vistos de um só lugar
+    # ------------------------------------------------------------------
+    def setup_cluster_tab(self):
+        f = self.cluster_frame
+        cl = self.settings.get("cluster") or {}
+        self.cluster_nodes = [dict(n) for n in cl.get("nodes", []) if isinstance(n, dict) and n.get("host")]
+        self._jobs = queue.Queue()
+        self._cl_busy = False
+        self._cl_last = 0.0
+        self._cl_targets = {}
+
+        # --- Este PC: deixar a API acessível para os outros ---
+        c = self.card(f, "Este PC")
+        self.expose_var = tk.StringVar(value=EXPOSE_LABELS.get(cl.get("expose"), EXPOSE_LABELS["local"]))
+        combo = ttk.Combobox(c, textvariable=self.expose_var, values=list(EXPOSE_LABELS.values()),
+                             width=24, state="readonly")
+        combo.bind("<<ComboboxSelected>>", self._on_expose_changed)
+        self.row(c, 0, "Quem pode ver este PC", combo, "monitoramento somente leitura, protegido pelo token")
+        self.remote_ctrl_var = tk.BooleanVar(value=False)
+        self.remote_ctrl_chk = ttk.Checkbutton(
+            c, text="Permitir que outro PC pause e retome a mineração daqui (quem tem o token "
+                    "também pode alterar o config pela API)", variable=self.remote_ctrl_var)
+        self.remote_ctrl_chk.grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=2)
+
+        bar = ttk.Frame(c)
+        bar.grid(row=2, column=0, columnspan=3, sticky=tk.W, pady=(8, 0))
+        ttk.Button(bar, text="🔑  Gerar token", command=self.generate_token).pack(side=tk.LEFT)
+        self.fw_btn = ttk.Button(bar, text="🛡  Liberar no firewall", command=self.apply_firewall)
+        self.fw_btn.pack(side=tk.LEFT, padx=6)
+        self.fw_status = ttk.Label(bar, text="", style="Muted.TLabel")
+        self.fw_status.pack(side=tk.LEFT, padx=(8, 0))
+
+        ts = ttk.Frame(c)
+        ts.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(8, 0))
+        self.ts_label = ttk.Label(ts, text="Tailscale: verificando…", style="Muted.TLabel")
+        self.ts_label.pack(side=tk.LEFT)
+        self.ts_link = ttk.Button(ts, text="Baixar Tailscale ↗", command=lambda: webbrowser.open(TAILSCALE_DOWNLOAD))
+        ttk.Label(c, text="Depois de mudar: clique em Salvar e reinicie o XMRig. Use a mesma porta e o mesmo "
+                          "token em todos os PCs (copiar a pasta já leva os dois).",
+                  style="Muted.TLabel", wraplength=880, justify=tk.LEFT).grid(
+            row=4, column=0, columnspan=3, sticky=tk.W, pady=(6, 0))
+
+        # --- Computadores do cluster ---
+        top = ttk.Frame(f)
+        top.pack(fill=tk.X, pady=(12, 0))
+        ttk.Button(top, text="🔄  Atualizar", command=self.refresh_cluster).pack(side=tk.LEFT)
+        self.ts_scan_btn = ttk.Button(top, text="🔍  Procurar no Tailscale", command=self.discover_tailscale)
+        self.ts_scan_btn.pack(side=tk.LEFT, padx=6)
+        ttk.Button(top, text="➕  Adicionar…", command=self.node_dialog).pack(side=tk.LEFT)
+        ttk.Button(top, text="Remover", command=self.remove_node).pack(side=tk.LEFT, padx=6)
+        self.cl_pause_btn = ttk.Button(top, text="⏸  Pausar", command=lambda: self.remote_control("pause"))
+        self.cl_pause_btn.pack(side=tk.LEFT, padx=(18, 0))
+        self.cl_resume_btn = ttk.Button(top, text="▶  Retomar", command=lambda: self.remote_control("resume"))
+        self.cl_resume_btn.pack(side=tk.LEFT, padx=6)
+        self.cl_status = ttk.Label(top, text="", style="Muted.TLabel")
+        self.cl_status.pack(side=tk.RIGHT)
+
+        hero = ttk.Frame(f)
+        hero.pack(fill=tk.X, pady=(8, 0))
+        self.cl_total = tk.Label(hero, text="-- H/s", font=font_mono(24, "bold"), bg=C["bg"], fg=C["accent"])
+        self.cl_total.pack()
+        self.cl_total_lbl = ttk.Label(hero, text="hashrate total do cluster", style="Muted.TLabel")
+        self.cl_total_lbl.pack()
+
+        card = ttk.LabelFrame(f, text="  Computadores  ", padding=8)
+        card.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
+        cols = [("name", "Nome", 130), ("host", "Endereço", 130), ("status", "Status", 240),
+                ("hr", "Hashrate 10s", 100), ("hr15", "Média 15m", 100), ("shares", "Shares", 110),
+                ("uptime", "Rodando há", 110)]
+        self.cl_tree = ttk.Treeview(card, columns=[k for k, _, _ in cols], show="headings", height=6)
+        for key, title, w in cols:
+            self.cl_tree.heading(key, text=title)
+            self.cl_tree.column(key, width=w, minwidth=60, anchor=tk.W if key in ("name", "status") else tk.CENTER)
+        self.cl_tree.tag_configure("ok", foreground=C["fg"])
+        self.cl_tree.tag_configure("paused", foreground=C["warn"])
+        self.cl_tree.tag_configure("off", foreground=C["muted"])
+        self.cl_tree.tag_configure("err", foreground=C["err"])
+        sb = ttk.Scrollbar(card, orient=tk.VERTICAL, command=self.cl_tree.yview)
+        self.cl_tree.configure(yscrollcommand=sb.set)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.cl_tree.pack(fill=tk.BOTH, expand=True)
+        self.cl_tree.bind("<Double-1>", lambda e: self.edit_selected_node())
+
+        self.cl_auto = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text=f"Atualizar a cada {CLUSTER_REFRESH_S}s enquanto esta aba estiver aberta. "
+                                "Duplo clique num PC para editar.",
+                        variable=self.cl_auto).pack(anchor=tk.W, pady=(6, 0))
+
+        self._update_expose_ui()
+        self._jobs_poll()
+        self._cluster_auto_tick()
+        self.root.after(800, self.check_tailscale)
+        if IS_WINDOWS:
+            self.root.after(1200, self.check_firewall)
+
+    # Tarefas em segundo plano: a thread trabalha e o resultado volta para a thread do Tk pela fila
+    def run_bg(self, work, done):
+        def target():
+            try:
+                result = ("ok", work())
+            except Exception as e:
+                result = ("err", e)
+            self._jobs.put((done, result))
+        threading.Thread(target=target, daemon=True).start()
+
+    def _jobs_poll(self):
+        try:
+            while True:
+                done, (status, value) = self._jobs.get_nowait()
+                try:
+                    done(status, value)
+                except Exception:
+                    traceback.print_exc()
+        except queue.Empty:
+            pass
+        self.root.after(150, self._jobs_poll)
+
+    # --- Este PC ---
+    def expose_mode(self):
+        label = self.expose_var.get() if hasattr(self, "expose_var") else ""
+        return next((k for k, v in EXPOSE_LABELS.items() if v == label), "local")
+
+    def set_expose(self, mode):
+        self.expose_var.set(EXPOSE_LABELS.get(mode, EXPOSE_LABELS["local"]))
+        self._update_expose_ui()
+
+    def _update_expose_ui(self):
+        local = self.expose_mode() == "local"
+        self.remote_ctrl_chk.state(["disabled"] if local else ["!disabled"])
+        self.fw_btn.configure(text="🛡  Remover regra do firewall" if local else "🛡  Liberar no firewall")
+        # Windows: no modo local só faz sentido remover se a regra existe
+        nothing_to_remove = local and IS_WINDOWS and not getattr(self, "_fw_exists", False)
+        self.fw_btn.state(["disabled"] if nothing_to_remove else ["!disabled"])
+
+    def _on_expose_changed(self, _event=None):
+        mode = self.expose_mode()
+        self._update_expose_ui()
+        self.save_settings()
+        if mode != "local" and not self.api_token.get().strip():
+            self.generate_token(quiet=True)
+        if mode != "local" and not self.api_enabled_var.get():
+            self.api_enabled_var.set(True)
+        if mode == "local":
+            self.set_status("API só para este PC. Salve e reinicie o XMRig para aplicar", "warn")
+        else:
+            self.set_status(f"Acesso pela {'Tailscale' if mode == 'tailscale' else 'rede local'}: "
+                            "clique em Salvar, reinicie o XMRig e libere no firewall", "warn")
+
+    def generate_token(self, quiet=False):
+        if self.api_token.get().strip() and not messagebox.askyesno(
+                "Gerar token", "Já existe um token. Trocar por um novo?\n\n"
+                               "Os outros PCs vão precisar do token novo para ver este."):
+            return
+        self.set_entry(self.api_token, secrets.token_urlsafe(18))
+        msg = "Token gerado (aba Rede). Clique em Salvar e use o mesmo token nos outros PCs"
+        self.set_status(msg, "warn" if quiet else "ok")
+
+    def check_firewall(self):
+        def done(status, exists):
+            self._fw_exists = status == "ok" and bool(exists)
+            self._update_expose_ui()
+            if status != "ok":
+                self.fw_status.configure(text="")
+            elif exists:
+                self.fw_status.configure(text="✔ regra do firewall criada", foreground=C["ok"])
+            else:
+                need = self.expose_mode() != "local"
+                self.fw_status.configure(text="⚠ sem regra no firewall" if need else "",
+                                         foreground=C["warn"])
+        self.run_bg(firewall_rule_exists_windows, done)
+
+    def apply_firewall(self):
+        mode = self.expose_mode()
+        try:
+            port = self._int(self.api_port.get(), "Porta da API", 1, 65535)
+        except ValueError as e:
+            messagebox.showerror("Firewall", str(e))
+            return
+        if IS_WINDOWS:
+            if mode == "local":
+                what = "remover a regra de entrada do XMRig Control"
+            else:
+                origem = f"do Tailscale ({TAILSCALE_CIDR})" if mode == "tailscale" else "da sub-rede local"
+                what = (f"liberar a porta TCP {port} só para o {EXE_NAME} e só para conexões {origem}")
+            if not messagebox.askyesno("Firewall do Windows",
+                                       f"Vou {what}.\n\nO Windows vai pedir permissão de administrador. Continuar?"):
+                return
+            if not firewall_apply_windows(mode, port, DEFAULT_EXE):
+                self.set_status("Firewall: permissão de administrador recusada", "err")
+                return
+            self.fw_status.configure(text="⏳ aplicando…", foreground=C["muted"])
+            self.root.after(3000, self.check_firewall)
+            return
+
+        if not shutil.which("ufw"):
+            messagebox.showinfo("Firewall", "O ufw não está instalado, então não há regra a criar.\n"
+                                            f"Se usa outro firewall, libere a porta TCP {port} para "
+                                            + ("a interface tailscale0." if mode == "tailscale" else "a rede local."))
+            return
+        script = firewall_script_linux(mode, port)
+        if not shutil.which("pkexec"):
+            cmd = f"sudo sh -c {shlex.quote(script)}"
+            self.root.clipboard_clear()
+            self.root.clipboard_append(cmd)
+            messagebox.showinfo("Firewall", "Rode este comando no terminal (já copiado):\n\n" + cmd)
+            return
+
+        def done(status, r):
+            if status == "ok" and r.returncode == 0:
+                self.fw_status.configure(text="✔ regras do ufw aplicadas", foreground=C["ok"])
+            else:
+                err = r if status != "ok" else (r.stderr.strip() or f"código {r.returncode}")
+                self.fw_status.configure(text=f"❌ ufw: {err}", foreground=C["err"])
+        self.fw_status.configure(text="⏳ aplicando…", foreground=C["muted"])
+        self.run_bg(lambda: run_quiet(["pkexec", "sh", "-c", script], timeout=180), done)
+
+    def check_tailscale(self):
+        def done(status, value):
+            if status == "ok":
+                me, peers = value
+                online = sum(1 for p in peers if p["online"])
+                self.ts_label.configure(
+                    text=f"Tailscale: ✔ conectado como {me['name']} ({me['ip']}) · {online} outro(s) PC(s) online",
+                    foreground=C["ok"])
+                self.ts_link.pack_forget()
+                self.ts_scan_btn.state(["!disabled"])
+            else:
+                self.ts_label.configure(text=f"Tailscale: {value}", foreground=C["warn"])
+                if "instalado" in str(value):
+                    self.ts_link.pack(side=tk.LEFT, padx=(10, 0))
+                    self.ts_scan_btn.state(["disabled"])
+        self.run_bg(tailscale_status, done)
+
+    # --- Lista de PCs ---
+    def _local_api(self):
+        try:
+            port = self._int(self.api_port.get(), "Porta da API", 1, 65535)
+        except ValueError:
+            port = DEFAULT_API_PORT
+        return port, self.api_token.get().strip()
+
+    def cluster_targets(self):
+        port, token = self._local_api()
+        out = [{"key": "local", "name": "Este PC", "host": "127.0.0.1", "port": port, "token": token}]
+        if not self.api_enabled_var.get():
+            out[0]["disabled"] = True
+        for n in self.cluster_nodes:
+            p = int(n.get("port") or port)
+            out.append({"key": f"{n['host']}:{p}", "name": n.get("name") or n["host"], "host": n["host"],
+                        "port": p, "token": n.get("token") or token})
+        return out
+
+    def _selected_target(self):
+        sel = self.cl_tree.selection()
+        return self._cl_targets.get(sel[0]) if sel else None
+
+    def _cluster_auto_tick(self):
+        if (self.cl_auto.get() and self.notebook.select() == str(self.cluster_frame)
+                and time.time() - self._cl_last >= CLUSTER_REFRESH_S):
+            self.refresh_cluster()
+        self.root.after(1000, self._cluster_auto_tick)
+
+    def refresh_cluster(self):
+        if self._cl_busy:
+            return
+        targets = self.cluster_targets()
+        self._cl_targets = {t["key"]: t for t in targets}
+        # Linhas: remove as que saíram da lista e cria as novas (mantém a seleção)
+        for iid in self.cl_tree.get_children():
+            if iid not in self._cl_targets:
+                self.cl_tree.delete(iid)
+        for i, t in enumerate(targets):
+            if not self.cl_tree.exists(t["key"]):
+                self.cl_tree.insert("", i, iid=t["key"], values=(t["name"], "", "⏳ consultando…", "", "", "", ""),
+                                    tags=("off",))
+            self.cl_tree.move(t["key"], "", i)
+        self._cl_busy = True
+        self._cl_last = time.time()
+
+        def one(t):
+            if t.get("disabled"):
+                return t["key"], ("err", "API desativada (aba Rede)")
+            try:
+                return t["key"], ("ok", api_request(t["host"], t["port"], "/2/summary", t["token"]))
+            except Exception as e:
+                return t["key"], ("err", api_error_text(e))
+
+        def work():
+            with ThreadPoolExecutor(max_workers=min(16, len(targets))) as ex:
+                return dict(ex.map(one, targets))
+
+        def done(status, res):
+            self._cl_busy = False
+            if status == "ok":
+                self.update_cluster(res)
+        self.run_bg(work, done)
+
+    def update_cluster(self, res):
+        total = total15 = 0.0
+        online = 0
+        for key, t in self._cl_targets.items():
+            if not self.cl_tree.exists(key):
+                continue
+            host = "este PC" if key == "local" else (t["host"] if t["port"] == self._local_api()[0]
+                                                     else f"{t['host']}:{t['port']}")
+            status, data = res.get(key, ("err", "sem resposta"))
+            if status != "ok":
+                tag = "off" if "parado" in data or "desativada" in data else "err"
+                self.cl_tree.item(key, values=(t["name"], host, f"● {data}", "--", "--", "--", "--"), tags=(tag,))
+                continue
+            hr = ((data.get("hashrate") or {}).get("total") or []) + [None, None, None]
+            results = data.get("results") or {}
+            good, tot = results.get("shares_good", 0), results.get("shares_total", 0)
+            shares = f"{good}/{tot}" + (f" ({tot - good} rej.)" if tot > good else "")
+            paused = bool(data.get("paused"))
+            name = t["name"] if key != "local" else f"Este PC ({data.get('worker_id') or '?'})"
+            state = "⏸ pausado" if paused else f"● minerando · v{data.get('version', '?')}"
+            self.cl_tree.item(key, tags=("paused" if paused else "ok",), values=(
+                name, host, state, fmt_hashrate(hr[0]), fmt_hashrate(hr[2] or hr[1]), shares,
+                fmt_duration(data.get("uptime"))))
+            online += 1
+            if not paused:
+                total += hr[0] or 0.0
+                total15 += hr[2] or hr[1] or hr[0] or 0.0
+
+        n = len(self._cl_targets)
+        self.cl_total.configure(text=fmt_hashrate(total) if online else "-- H/s")
+        label = f"hashrate total do cluster · {online} de {n} PC(s) respondendo"
+        ctx = self._earn_ctx
+        daily = estimate_daily_xmr(total15, ctx["net"], ctx["fee"]) if ctx else None
+        if daily:
+            brl = ctx.get("brl")
+            label += f" · estimativa ~{fmt_xmr(round(daily, 8))} XMR/dia" + (
+                f" ({fmt_money(daily * brl)}/dia, {fmt_money(daily * brl * 30)}/mês)" if brl else "")
+        elif total15:
+            label += " · abra a aba Ganhos uma vez para ver a estimativa"
+        self.cl_total_lbl.configure(text=label)
+        self.cl_status.configure(text=f"● Atualizado às {time.strftime('%H:%M:%S')}", foreground=C["ok"])
+
+    def discover_tailscale(self):
+        port, token = self._local_api()
+        self.ts_scan_btn.state(["disabled"])
+        self.cl_status.configure(text="⏳ Procurando PCs com XMRig no Tailscale…", foreground=C["muted"])
+
+        def probe(p):
+            try:
+                api_request(p["ip"], port, "/2/summary", token, timeout=3)
+                return p, "ok"
+            except urllib.error.HTTPError as e:
+                return p, api_error_text(e)  # respondeu: tem XMRig ali, só o token não bate
+            except Exception:
+                return p, None
+
+        def work():
+            _me, peers = tailscale_status()
+            online = [p for p in peers if p["online"]]
+            if not online:
+                return 0, []
+            with ThreadPoolExecutor(max_workers=min(16, len(online))) as ex:
+                return len(online), [(p, s) for p, s in ex.map(probe, online) if s]
+
+        def done(status, value):
+            self.ts_scan_btn.state(["!disabled"])
+            if status != "ok":
+                self.cl_status.configure(text=f"❌ {value}", foreground=C["err"])
+                return
+            n_online, found = value
+            known = {n["host"] for n in self.cluster_nodes}
+            added = []
+            for p, s in found:
+                if p["ip"] not in known:
+                    self.cluster_nodes.append({"name": p["name"], "host": p["ip"], "port": port, "token": ""})
+                    added.append(p["name"] + ("" if s == "ok" else f" ({s})"))
+            if added:
+                self.save_settings()
+            self.cl_status.configure(
+                text=f"✔ {len(found)} com XMRig entre {n_online} PC(s) online · {len(added)} novo(s)",
+                foreground=C["ok"])
+            self._cl_busy = False
+            self.refresh_cluster()
+            if not found:
+                messagebox.showinfo(
+                    "Procurar no Tailscale",
+                    f"Nenhum XMRig respondeu na porta {port} dos {n_online} PC(s) online no Tailscale.\n\n"
+                    "Em cada um dos outros PCs, no XMRig Control:\n"
+                    "1. Aba Cluster → \"Quem pode ver este PC\" = Tailscale\n"
+                    "2. Use a mesma porta e o mesmo token deste PC (aba Rede)\n"
+                    "3. Salvar, reiniciar o XMRig e clicar em \"Liberar no firewall\"")
+        self.run_bg(work, done)
+
+    def node_dialog(self, node=None):
+        port, _ = self._local_api()
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Editar computador" if node else "Adicionar computador")
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        fields = {}
+        spec = [("name", "Nome", node.get("name", "") if node else "", ""),
+                ("host", "Endereço", node.get("host", "") if node else "", "IP ou nome do Tailscale (100.x.y.z)"),
+                ("port", "Porta", node.get("port", port) if node else port, ""),
+                ("token", "Token", node.get("token", "") if node else "", "vazio = o mesmo deste PC")]
+        for r, (key, label, value, hint) in enumerate(spec):
+            ttk.Label(body, text=label).grid(row=r, column=0, sticky=tk.W, pady=4, padx=(0, 12))
+            e = ttk.Entry(body, width=30, show="•" if key == "token" else "")
+            e.insert(0, str(value))
+            e.grid(row=r, column=1, sticky=tk.W, pady=4)
+            if hint:
+                ttk.Label(body, text=hint, style="Muted.TLabel").grid(row=r, column=2, sticky=tk.W, padx=(10, 0))
+            fields[key] = e
+
+        def ok():
+            host = fields["host"].get().strip()
+            if not host:
+                messagebox.showerror("Computador", "Informe o endereço.", parent=dlg)
+                return
+            try:
+                p = self._int(fields["port"].get(), "Porta", 1, 65535)
+            except ValueError as e:
+                messagebox.showerror("Computador", str(e), parent=dlg)
+                return
+            new = {"name": fields["name"].get().strip() or host, "host": host, "port": p,
+                   "token": fields["token"].get().strip()}
+            if any(n is not node and n["host"] == host and int(n.get("port") or port) == p
+                   for n in self.cluster_nodes):
+                messagebox.showerror("Computador", "Esse computador já está na lista.", parent=dlg)
+                return
+            if node:
+                node.clear()
+                node.update(new)
+            else:
+                self.cluster_nodes.append(new)
+            self.save_settings()
+            dlg.destroy()
+            self._cl_busy = False
+            self.refresh_cluster()
+
+        btns = ttk.Frame(body)
+        btns.grid(row=len(spec), column=0, columnspan=3, sticky=tk.E, pady=(12, 0))
+        ttk.Button(btns, text="Cancelar", command=dlg.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btns, text="Salvar", style="Accent.TButton", command=ok).pack(side=tk.RIGHT, padx=6)
+        dlg.bind("<Return>", lambda e: ok())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        fields["name" if not node else "host"].focus_set()
+        dlg.grab_set()
+
+    def _node_for(self, target):
+        for n in self.cluster_nodes:
+            if n["host"] == target["host"] and int(n.get("port") or target["port"]) == target["port"]:
+                return n
+        return None
+
+    def edit_selected_node(self):
+        t = self._selected_target()
+        if not t or t["key"] == "local":
+            return
+        node = self._node_for(t)
+        if node:
+            self.node_dialog(node)
+
+    def remove_node(self):
+        t = self._selected_target()
+        if not t:
+            self.cl_status.configure(text="Selecione um computador na lista", foreground=C["warn"])
+            return
+        if t["key"] == "local":
+            self.cl_status.configure(text="Este PC sempre aparece na lista", foreground=C["warn"])
+            return
+        if not messagebox.askyesno("Remover", f"Tirar {t['name']} da lista do cluster?\n"
+                                              "(Não muda nada naquele PC.)"):
+            return
+        node = self._node_for(t)
+        if node:
+            self.cluster_nodes.remove(node)
+            self.save_settings()
+        self._cl_busy = False
+        self.refresh_cluster()
+
+    def remote_control(self, method):
+        t = self._selected_target()
+        if not t:
+            self.cl_status.configure(text="Selecione um computador na lista", foreground=C["warn"])
+            return
+        verb = "Pausando" if method == "pause" else "Retomando"
+        self.cl_status.configure(text=f"⏳ {verb} {t['name']}…", foreground=C["muted"])
+        payload = {"jsonrpc": "2.0", "id": 1, "method": method}
+
+        def done(status, value):
+            if status == "ok" and not (isinstance(value, dict) and value.get("error")):
+                feito = "pausado" if method == "pause" else "retomado"
+                self.cl_status.configure(text=f"✔ {t['name']}: {feito}", foreground=C["ok"])
+            else:
+                if status == "ok":
+                    err = value["error"]
+                    msg = str(err.get("message", err)) if isinstance(err, dict) else str(err)
+                else:
+                    msg = api_error_text(value)
+                if "controle remoto" in msg:
+                    msg += " (marque a opção na aba Cluster daquele PC, salve e reinicie o XMRig)"
+                self.cl_status.configure(text=f"❌ {t['name']}: {msg}", foreground=C["err"])
+            self._cl_busy = False
+            self.root.after(800, self.refresh_cluster)
+        self.run_bg(lambda: api_request(t["host"], t["port"], "/json_rpc", t["token"], payload, timeout=5), done)
 
     # ------------------------------------------------------------------
     # Log (Linux): mostra o xmrig.log do XMRig iniciado pelo GUI

@@ -10,8 +10,12 @@ Funciona no **Windows x64** e no **Linux x86_64**.
 
 ## Recursos
 
-- **Monitor em tempo real**: hashrate (10s/60s/15m), gráfico, shares, ping, huge pages e hashrate por thread, via API HTTP local do XMRig (somente leitura, em `127.0.0.1`).
+- **Monitor em tempo real**: hashrate (10s/60s/15m), gráfico, shares, ping, huge pages e hashrate por thread, via API HTTP local do XMRig (somente leitura, por padrão só em `127.0.0.1`).
 - **Ganhos** (pool supportxmr): saldo pendente e total pago (em XMR e R$), progresso até o pagamento mínimo, estimativa por dia e por mês, previsão do próximo pagamento, computadores ativos e pagamentos recentes. Usa a API pública da pool com o endereço da sua carteira e a cotação do CoinGecko. Nenhum outro dado é enviado.
+- **Cluster** (aba 🖥): veja vários PCs que mineram para a mesma carteira numa tela só, com nome, status, hashrate (10s e média 15m), shares, tempo rodando, hashrate total e estimativa de ganho do conjunto.
+  - **Tailscale (recomendado):** funciona com PCs em casas ou redes diferentes, sem abrir porta no roteador, e o tráfego vai criptografado. O botão **Procurar no Tailscale** lista os PCs online e adiciona sozinho os que têm o XMRig respondendo. Também dá para adicionar PCs pelo IP, pela rede local.
+  - Em cada PC que vai ser visto: escolha **Quem pode ver este PC** = Tailscale (ou Rede local), use **o mesmo token e a mesma porta** em todos (copiar a pasta já leva os dois), clique em **Salvar**, reinicie o XMRig e clique em **Liberar no firewall**.
+  - Opcional: **pausar e retomar** a mineração de outro PC. Fica desligado por padrão e precisa ser liberado no PC que vai ser controlado.
 - **Configuração por abas**: pool, carteira (com validação do endereço), CPU, rede e opções avançadas. Ao salvar, os campos que o GUI não edita são preservados.
 - **Iniciar e parar** o XMRig pelo GUI, no console ou **em segundo plano** (sem janela, com a saída na aba **Log**). No Linux ele sempre roda em segundo plano. Se você fechar o GUI e mantiver o XMRig minerando, reabra o GUI e clique em **Parar** para encerrá-lo.
 - **Automação** (aba ⏰):
@@ -84,7 +88,9 @@ Ficam **fora do Git** (ver `.gitignore`): `config.json` (sua carteira), `xmrig_c
 ## Segurança
 
 - Os instaladores conferem o SHA256 do pacote contra o `SHA256SUMS` publicado no mesmo release, e também os hashes internos do executável. Isso garante que o download chegou íntegro, mas **não** valida a assinatura GPG (`SHA256SUMS.sig`).
-- A API HTTP do XMRig fica só em `127.0.0.1` e em modo somente leitura. Opcionalmente, defina um token na aba **Rede**.
+- Por padrão, a API HTTP do XMRig fica só em `127.0.0.1` e em modo somente leitura.
+- Com a aba **Cluster** liberando o acesso pela rede, a API passa a escutar em todas as interfaces (`0.0.0.0`) e exige token. A regra de firewall criada pelo app só aceita conexões ao `xmrig.exe`, naquela porta, vindas do Tailscale (`100.64.0.0/10`) ou da sub-rede local. No Windows ela se chama `XMRig-Control-API` e pede administrador uma vez. No Linux são regras do `ufw`. A API usa HTTP simples, então pela rede local o token trafega sem criptografia. Pelo Tailscale, tudo vai criptografado.
+- Com **pausar e retomar** liberado, a API sai do modo somente leitura: quem tem o token também consegue alterar o config daquele PC pela API. Trate o token como uma senha.
 - Prefira TLS na conexão com a pool (ex.: `pool.supportxmr.com:443` com **Usar TLS** marcado).
 
 ## Créditos
