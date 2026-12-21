@@ -76,6 +76,12 @@ WATCH_MIN_UPTIME_S = 120        # não julga o hashrate nos primeiros minutos (p
 CRASH_RESTART_DELAY_MS = 10000
 PAY_CHECK_S = 600               # consulta de pagamentos em segundo plano
 
+# Atualização do XMRig (release oficial no GitHub)
+XMRIG_LATEST_API = "https://api.github.com/repos/xmrig/xmrig/releases/latest"
+XMRIG_RELEASES = "https://github.com/xmrig/xmrig/releases"
+UPDATE_CHECK_S = 86400
+VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
 # Cluster: monitorar outros PCs pela API HTTP do XMRig (via Tailscale ou rede local)
 CLUSTER_REFRESH_S = 5
 TAILSCALE_CIDR = "100.64.0.0/10"       # faixa de IPs que o Tailscale distribui
@@ -466,6 +472,23 @@ def energy_cost_day(watts, kwh_price):
     return watts * 24 / 1000 * kwh_price
 
 
+def parse_version(text):
+    m = VERSION_RE.search(str(text or ""))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def installed_xmrig_version():
+    """Versão do xmrig desta pasta (xmrig --version), ou None."""
+    if not os.path.exists(DEFAULT_EXE):
+        return None
+    try:
+        r = run_quiet([DEFAULT_EXE, "--version"], timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    v = parse_version(r.stdout)
+    return ".".join(map(str, v)) if v else None
+
+
 def firewall_rule_exists_windows():
     r = run_quiet(["netsh", "advfirewall", "firewall", "show", "rule", f"name={FW_RULE_NAME}"])
     return r.returncode == 0
@@ -737,6 +760,39 @@ class XMRigConfigGUI:
     def check(self, card, r, text, var):
         ttk.Checkbutton(card, text=text, variable=var).grid(row=r, column=0, columnspan=3, sticky=tk.W, pady=2)
 
+    def scroll_area(self, parent):
+        """Área com rolagem vertical (barra e roda do mouse). Retorna o frame onde pôr o conteúdo."""
+        canvas = tk.Canvas(parent, bg=C["bg"], highlightthickness=0, borderwidth=0)
+        sb = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=canvas.yview)
+        inner = ttk.Frame(canvas, padding=(0, 0, 8, 0))
+        win = canvas.create_window((0, 0), window=inner, anchor=tk.NW)
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        def refresh(_e=None):
+            canvas.configure(scrollregion=(0, 0, inner.winfo_reqwidth(), inner.winfo_reqheight()))
+            if inner.winfo_reqheight() > canvas.winfo_height() > 1:
+                if not sb.winfo_ismapped():
+                    sb.pack(side=tk.RIGHT, fill=tk.Y, before=canvas)
+            else:
+                sb.pack_forget()
+                canvas.yview_moveto(0)
+
+        def wheel(e):
+            w = self.root.winfo_containing(e.x_root, e.y_root)
+            if w is None or not str(w).startswith(str(canvas)) or not sb.winfo_ismapped():
+                return
+            if getattr(e, "num", None) in (4, 5):  # Linux
+                canvas.yview_scroll(-1 if e.num == 4 else 1, "units")
+            else:
+                canvas.yview_scroll(int(-e.delta / 120) or (-1 if e.delta > 0 else 1), "units")
+
+        inner.bind("<Configure>", refresh)
+        canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(win, width=e.width), refresh()))
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_all(seq, wheel, add="+")
+        return inner
+
     @staticmethod
     def wrap_label(parent):
         """Rótulo discreto que quebra linha na largura disponível (use com sticky=EW)."""
@@ -977,6 +1033,10 @@ class XMRigConfigGUI:
             self.settings["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
             self.settings["close_to_tray"] = bool(self.close_to_tray_var.get())
             self.settings["autostart_mine"] = bool(self.autostart_mine_var.get())
+        if hasattr(self, "upd_auto_var"):
+            up = self.settings.get("update_check") or {}
+            up["enabled"] = bool(self.upd_auto_var.get())
+            self.settings["update_check"] = up
         if hasattr(self, "wd_crash_var"):
             self.settings["watchdog"] = {
                 "crash": bool(self.wd_crash_var.get()), "zero": bool(self.wd_zero_var.get()),
@@ -1504,7 +1564,7 @@ class XMRigConfigGUI:
     # Aba Automação: bandeja, iniciar com o sistema e agendamento
     # ------------------------------------------------------------------
     def setup_automation_tab(self):
-        f = self.auto_frame
+        f = self.scroll_area(self.auto_frame)  # muitos cards: rola se a janela for baixa
         st = self.settings
 
         c = self.card(f, "Bandeja do sistema")
@@ -1592,6 +1652,25 @@ class XMRigConfigGUI:
         self.wd_status = ttk.Label(c, text="Nenhum evento da vigia até agora", style="Muted.TLabel")
         self.wd_status.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(4, 0))
         self.root.after(30000, self._pay_tick)
+
+        c = self.card(f, "Atualização do XMRig")
+        up = st.get("update_check") or {}
+        self.upd_auto_var = tk.BooleanVar(value=bool(up.get("enabled", True)))
+        bar = ttk.Frame(c)
+        bar.grid(row=0, column=0, columnspan=3, sticky=tk.W)
+        self.upd_label = ttk.Label(bar, text="Versão instalada: verificando…")
+        self.upd_label.pack(side=tk.LEFT)
+        self.upd_btn = ttk.Button(bar, text="⬇  Atualizar…", style="Accent.TButton", command=self.update_xmrig)
+        self.upd_check_btn = ttk.Button(bar, text="🔄  Verificar agora", command=lambda: self._read_installed_version(
+            then=lambda: self.check_update(force=True)))
+        self.upd_check_btn.pack(side=tk.LEFT, padx=(14, 0))
+        ttk.Checkbutton(c, text="Verificar uma vez por dia e avisar na bandeja (consulta só o GitHub do XMRig)",
+                        variable=self.upd_auto_var, command=self.save_settings).grid(
+            row=1, column=0, columnspan=3, sticky=tk.W, pady=(6, 0))
+        self._xmrig_version = None
+        self._latest_version = up.get("latest")
+        self.root.after(1500, self._read_installed_version)
+        self.root.after(60000, self._update_tick)
 
         ttk.Label(f, text="O agendamento e o início automático só funcionam com o XMRig Control aberto "
                           "(pode ficar só na bandeja). Mineração iniciada por eles roda em segundo plano, "
@@ -1754,6 +1833,109 @@ class XMRigConfigGUI:
         self.save_settings()
         if paid > last and self.wd_pay_var.get():
             self.notify(f"💰 Pagamento recebido: {fmt_xmr((paid - last) / ATOMIC)} XMR", "ok")
+
+    # ------------------------------------------------------------------
+    # Atualização do XMRig
+    # ------------------------------------------------------------------
+    def _read_installed_version(self, then=None):
+        def done(status, v):
+            self._xmrig_version = v if status == "ok" else None
+            self._show_update_state()
+            if then:
+                then()
+        self.run_bg(installed_xmrig_version, done)
+
+    def _update_tick(self):
+        up = self.settings.get("update_check") or {}
+        if self.upd_auto_var.get() and time.time() - float(up.get("ts") or 0) >= UPDATE_CHECK_S:
+            self.check_update()
+        self.root.after(3600 * 1000, self._update_tick)
+
+    def check_update(self, force=False):
+        self.upd_check_btn.state(["disabled"])
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": HTTP_UA}
+
+        def done(status, rel):
+            self.upd_check_btn.state(["!disabled"])
+            up = self.settings.get("update_check") or {}
+            if status != "ok":
+                if force:
+                    self.set_status(f"Não foi possível consultar o GitHub: {getattr(rel, 'reason', rel)}", "err")
+                return
+            latest = parse_version(rel.get("tag_name"))
+            if not latest:
+                return
+            self._latest_version = ".".join(map(str, latest))
+            up.update(ts=time.time(), latest=self._latest_version)
+            self.settings["update_check"] = up
+            self.save_settings()
+            self._show_update_state()
+            cur = parse_version(self._xmrig_version)
+            if cur and latest > cur:
+                if up.get("notified") != self._latest_version:
+                    up["notified"] = self._latest_version
+                    self.save_settings()
+                    self.notify(f"Nova versão do XMRig: {self._latest_version} (instalada: {self._xmrig_version}). "
+                                "Atualize na aba Automação", "ok")
+            elif force:
+                self.set_status(f"O XMRig está atualizado ({self._xmrig_version or '?'})", "ok")
+        self.run_bg(lambda: self._get_json(XMRIG_LATEST_API, headers, timeout=15), done)
+
+    def _show_update_state(self):
+        cur, latest = self._xmrig_version, self._latest_version
+        if not cur:
+            text, color = f"{EXE_NAME} não encontrado nesta pasta", C["warn"]
+        elif not latest:
+            text, color = f"Versão instalada: {cur}", C["fg"]
+        elif parse_version(latest) > parse_version(cur):
+            text, color = f"Versão instalada: {cur} · nova versão disponível: {latest}", C["warn"]
+        else:
+            text, color = f"Versão instalada: {cur} · é a mais recente", C["ok"]
+        self.upd_label.configure(text=text, foreground=color)
+        newer = bool(latest and (not cur or parse_version(latest) > parse_version(cur)))
+        if newer:
+            self.upd_btn.pack(side=tk.LEFT, padx=(14, 0), before=self.upd_check_btn)
+        else:
+            self.upd_btn.pack_forget()
+
+    def update_xmrig(self):
+        """Roda o instalador do projeto, que baixa o release oficial e confere o SHA256."""
+        if self.api_online and not self.xmrig_running():
+            messagebox.showinfo("Atualizar XMRig", "Há um XMRig rodando fora deste programa.\n"
+                                                   "Pare-o antes de atualizar.")
+            return
+        latest = self._latest_version or "a mais recente"
+        if IS_WINDOWS:
+            installer = os.path.join(BASE_DIR, "Instalar XMRig.bat")
+            if not os.path.exists(installer):
+                messagebox.showerror("Atualizar XMRig", f"Instalador não encontrado:\n{installer}")
+                return
+            msg = (f"Vou abrir o instalador para baixar o XMRig {latest} do GitHub oficial. Ele só instala se "
+                   "o SHA256 conferir.")
+            if self.xmrig_running():
+                msg += "\n\nO XMRig será parado antes. Depois, clique em Iniciar de novo."
+            if not messagebox.askyesno("Atualizar XMRig", msg + "\n\nContinuar?"):
+                return
+            if self.xmrig_running():
+                self._stopping = True
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+            try:
+                subprocess.Popen(["cmd", "/c", installer], cwd=BASE_DIR,
+                                 creationflags=subprocess.CREATE_NEW_CONSOLE)
+            except OSError as e:
+                messagebox.showerror("Atualizar XMRig", str(e))
+                return
+            self.set_status("Instalador aberto: quando ele terminar, clique em Verificar agora", "info")
+            return
+        cmd = f'cd "{BASE_DIR}" && bash setup_linux.sh --no-hugepages'
+        self.root.clipboard_clear()
+        self.root.clipboard_append(cmd)
+        messagebox.showinfo("Atualizar XMRig", "Pare o XMRig e rode no terminal (já copiado):\n\n" + cmd +
+                            "\n\nDepois, clique em Verificar agora.")
 
     # ------------------------------------------------------------------
     # Ganhos: saldo, pagamentos e estimativas pela API pública da supportxmr
