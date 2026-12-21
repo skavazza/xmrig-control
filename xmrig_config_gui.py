@@ -254,6 +254,30 @@ def default_rig_id():
     return re.sub(r"[^a-z0-9_-]+", "-", name).strip("-") or "pc"
 
 
+def pool_worker_name(rig):
+    """Rig ID no formato aceito dentro da senha da pool (":" separa o e-mail)."""
+    return re.sub(r"[:\s]+", "-", str(rig or "").strip())
+
+
+def pool_password(url, password, rig):
+    """Senha enviada à pool. A supportxmr ignora o rig-id: o nome do PC é a senha (ou "nome:email"),
+    e com a senha "x" ela não separa os PCs. Lá, "x" ou vazio vira o Rig ID; o resto não muda."""
+    name = pool_worker_name(rig)
+    first, sep, rest = password.partition(":")
+    if "supportxmr" in url.lower() and first.strip().lower() in ("", "x") and name:
+        return name + sep + rest
+    return password
+
+
+def pool_password_field(url, password, rig):
+    """Inverso de pool_password: mostra "x" no campo quando a senha salva é só o Rig ID.
+    Assim o nome acompanha o Rig ID se ele mudar (ex.: pasta copiada para outro PC)."""
+    first, sep, rest = password.partition(":")
+    if "supportxmr" in url.lower() and first and first == pool_worker_name(rig):
+        return "x" + sep + rest
+    return password
+
+
 def deep_merge(base, override):
     """Aplica `override` sobre `base` preservando campos que o GUI não conhece."""
     out = copy.deepcopy(base)
@@ -866,7 +890,7 @@ class XMRigConfigGUI:
         self.wallet_status.grid(row=1, column=1, sticky=tk.W)
         self.pool_pass = ttk.Entry(c, width=24)
         self.pool_pass.insert(0, "x")
-        self.row(c, 2, "Senha", self.pool_pass, "normalmente \"x\"")
+        self.row(c, 2, "Senha", self.pool_pass, "\"x\" = na supportxmr, envia o Rig ID como nome do PC")
         rig = ttk.Frame(c)
         self.rig_id = ttk.Entry(rig, width=24)
         self.rig_id.insert(0, default_rig_id())
@@ -1144,7 +1168,7 @@ class XMRigConfigGUI:
             "pools": [{
                 "url": self.pool_url.get().strip(),
                 "user": self.wallet_addr.get().strip(),
-                "pass": self.pool_pass.get(),
+                "pass": pool_password(self.pool_url.get(), self.pool_pass.get(), self.rig_id.get()),
                 "rig-id": self.rig_id.get().strip() or None,
                 "nicehash": False,
                 "keepalive": self.keepalive_var.get(),
@@ -1247,8 +1271,9 @@ class XMRigConfigGUI:
             pool = pools[0]
             self.pool_url.set(pool.get("url", ""))
             self.set_entry(self.wallet_addr, pool.get("user", ""))
-            self.set_entry(self.pool_pass, pool.get("pass", ""))
             self.set_entry(self.rig_id, pool.get("rig-id", ""))
+            self.set_entry(self.pool_pass, pool_password_field(
+                pool.get("url") or "", pool.get("pass") or "", pool.get("rig-id")))
             self.keepalive_var.set(bool(pool.get("keepalive", True)))
             self.tls_var.set(bool(pool.get("tls", False)))
 
@@ -1294,6 +1319,11 @@ class XMRigConfigGUI:
         self.validate_wallet()
         self.save_settings()  # guarda o modo de acesso da API lido do config
         self.set_status(f"Config carregada: {os.path.basename(path)}", "ok")
+        if pools and (pools[0].get("pass") or "") != pool_password(
+                self.pool_url.get(), self.pool_pass.get(), self.rig_id.get()):
+            # Config antigo, com a senha "x": conta como alteração até ser salvo
+            self.saved_snapshot = None
+            self.set_status("Clique em Salvar para a supportxmr identificar este PC pelo Rig ID", "warn")
 
     # ------------------------------------------------------------------
     # Execução do XMRig
@@ -2351,8 +2381,8 @@ class XMRigConfigGUI:
                 L[k].configure(text="--")
             self.earn_note.configure(text="Sem hashrate para estimar: inicie o XMRig ou aguarde a pool registrar shares.")
 
-        # Hashrate deste PC visto pela pool (pelo Rig ID): reserva para o card Energia
-        rig = self.rig_id.get().strip()
+        # Hashrate deste PC visto pela pool (pelo nome enviado na senha): reserva para o card Energia
+        rig = pool_password(self.pool_url.get(), self.pool_pass.get(), self.rig_id.get()).partition(":")[0]
         wk = (d.get("workers") or {}).get(rig) if rig else None
         self._rig_pool_hr = wk.get("hash") if isinstance(wk, dict) else None
         self.update_energy()
