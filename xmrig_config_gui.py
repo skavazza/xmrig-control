@@ -76,6 +76,11 @@ WATCH_MIN_UPTIME_S = 120        # não julga o hashrate nos primeiros minutos (p
 CRASH_RESTART_DELAY_MS = 10000
 PAY_CHECK_S = 600               # consulta de pagamentos em segundo plano
 
+# Threads conforme o uso do PC
+USAGE_TICK_MS = 5000
+USAGE_ACTIVE_IDLE_S = 10        # mexeu no mouse/teclado há menos que isso = em uso
+USAGE_MIN_SWITCH_S = 60         # intervalo mínimo entre trocas (cada troca reinicia o XMRig)
+
 # Atualização do XMRig (release oficial no GitHub)
 XMRIG_LATEST_API = "https://api.github.com/repos/xmrig/xmrig/releases/latest"
 XMRIG_RELEASES = "https://github.com/xmrig/xmrig/releases"
@@ -470,6 +475,28 @@ def energy_cost_day(watts, kwh_price):
     if watts is None or kwh_price is None:
         return None
     return watts * 24 / 1000 * kwh_price
+
+
+def idle_seconds():
+    """Segundos desde o último uso de mouse/teclado, ou None se não der para saber."""
+    try:
+        if IS_WINDOWS:
+            import ctypes
+
+            class LASTINPUTINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+            lii = LASTINPUTINFO()
+            lii.cbSize = ctypes.sizeof(lii)
+            if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+                return None
+            now = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+            return ((now - lii.dwTime) & 0xFFFFFFFF) / 1000.0
+        if shutil.which("xprintidle"):  # Linux com X11
+            r = run_quiet(["xprintidle"], timeout=3)
+            return int(r.stdout.strip()) / 1000.0 if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+        pass
+    return None
 
 
 def parse_version(text):
@@ -1033,6 +1060,10 @@ class XMRigConfigGUI:
             self.settings["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
             self.settings["close_to_tray"] = bool(self.close_to_tray_var.get())
             self.settings["autostart_mine"] = bool(self.autostart_mine_var.get())
+        if hasattr(self, "usage_var"):
+            self.settings["usage"] = {"enabled": bool(self.usage_var.get()),
+                                      "active_threads": int(self.usage_threads.get() or 1),
+                                      "idle_min": int(self.usage_idle.get() or 5)}
         if hasattr(self, "upd_auto_var"):
             up = self.settings.get("update_check") or {}
             up["enabled"] = bool(self.upd_auto_var.get())
@@ -1316,7 +1347,7 @@ class XMRigConfigGUI:
 
         args = [exe, "-c", self.config_path]
         if threads is None:
-            threads = self.force_threads_var.get()
+            threads = self.usage_wanted_threads()[0]
         threads = str(threads)
         self._cur_threads = threads
         if threads.isdigit():
@@ -1653,6 +1684,35 @@ class XMRigConfigGUI:
         self.wd_status.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(4, 0))
         self.root.after(30000, self._pay_tick)
 
+        c = self.card(f, "Uso do PC")
+        us = st.get("usage") or {}
+        cores = os.cpu_count() or 2
+        self.usage_var = tk.BooleanVar(value=bool(us.get("enabled", False)))
+        ttk.Checkbutton(c, text="Minerar com menos threads enquanto eu uso o PC (e com todas quando ele está ocioso)",
+                        variable=self.usage_var, command=self._on_usage_changed).grid(
+            row=0, column=0, columnspan=3, sticky=tk.W, pady=2)
+        row = ttk.Frame(c)
+        row.grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=4)
+        ttk.Label(row, text="Threads enquanto uso o PC").pack(side=tk.LEFT)
+        self.usage_threads = ttk.Combobox(row, values=[str(i) for i in range(1, cores)] or ["1"], width=4,
+                                          state="readonly")
+        self.usage_threads.set(str(us.get("active_threads", max(1, cores // 4))))
+        self.usage_threads.bind("<<ComboboxSelected>>", lambda e: self._on_usage_changed())
+        self.usage_threads.pack(side=tk.LEFT, padx=(6, 18))
+        ttk.Label(row, text="Ocioso depois de").pack(side=tk.LEFT)
+        self.usage_idle = ttk.Combobox(row, values=["1", "2", "5", "10", "15", "30"], width=4, state="readonly")
+        self.usage_idle.set(str(us.get("idle_min", 5)))
+        self.usage_idle.bind("<<ComboboxSelected>>", lambda e: self._on_usage_changed())
+        self.usage_idle.pack(side=tk.LEFT, padx=6)
+        ttk.Label(row, text="min sem mouse/teclado (aí usa as threads da aba CPU)", style="Muted.TLabel").pack(side=tk.LEFT)
+        self.usage_status = ttk.Label(c, text="", style="Muted.TLabel")
+        self.usage_status.grid(row=2, column=0, columnspan=3, sticky=tk.W)
+        ttk.Label(c, text="Cada troca reinicia o XMRig (alguns segundos sem minerar), no máximo uma por minuto. "
+                          "Vale para o XMRig iniciado por este app, que passa a rodar em segundo plano.", style="Muted.TLabel").grid(
+            row=3, column=0, columnspan=3, sticky=tk.W, pady=(2, 0))
+        self._usage_last_switch = 0.0
+        self.root.after(USAGE_TICK_MS, self._usage_tick)
+
         c = self.card(f, "Atualização do XMRig")
         up = st.get("update_check") or {}
         self.upd_auto_var = tk.BooleanVar(value=bool(up.get("enabled", True)))
@@ -1762,11 +1822,12 @@ class XMRigConfigGUI:
         self._restart_times.append(now)
         return True
 
-    def restart_xmrig(self, reason, threads=None):
-        """Para o XMRig iniciado por este app e inicia de novo (mesmo modo de janela)."""
+    def restart_xmrig(self, reason, threads=None, background=None):
+        """Para o XMRig iniciado por este app e inicia de novo (por padrão, no mesmo modo de janela)."""
         if not self.xmrig_running():
             return False
-        self._restart = {"threads": threads, "background": self.proc_background, "reason": reason}
+        bg = self.proc_background if background is None else background
+        self._restart = {"threads": threads, "background": bg, "reason": reason}
         self._stopping = True
         self.proc.terminate()
         return True
@@ -1833,6 +1894,67 @@ class XMRigConfigGUI:
         self.save_settings()
         if paid > last and self.wd_pay_var.get():
             self.notify(f"💰 Pagamento recebido: {fmt_xmr((paid - last) / ATOMIC)} XMR", "ok")
+
+    # ------------------------------------------------------------------
+    # Uso do PC: menos threads enquanto alguém usa o computador
+    # ------------------------------------------------------------------
+    def usage_wanted_threads(self):
+        """(threads desejadas agora, segundos ocioso ou None)."""
+        full = self.force_threads_var.get()
+        if not self.usage_var.get():
+            return full, None
+        idle = idle_seconds()
+        if idle is None:
+            return full, None
+        cur = getattr(self, "_cur_threads", None)
+        reduced = self.usage_threads.get()
+        if idle >= int(self.usage_idle.get() or 5) * 60:
+            return full, idle
+        if idle < USAGE_ACTIVE_IDLE_S or cur is None:
+            return reduced, idle
+        return cur, idle  # entre os dois limites: mantém como está
+
+    def _on_usage_changed(self):
+        self.save_settings()
+        if self.usage_var.get() and idle_seconds() is None:
+            self.usage_status.configure(
+                text="⚠ Não deu para medir o uso do PC" + ("" if IS_WINDOWS else ": instale o xprintidle (X11)"),
+                foreground=C["warn"])
+        elif self.usage_var.get() and self.pause_active_var.get():
+            self.usage_status.configure(
+                text="⚠ A opção \"Pausar enquanto o mouse/teclado estiver em uso\" (aba Avançado) já pausa tudo "
+                     "enquanto você usa o PC: desmarque-a para usar esta", foreground=C["warn"])
+        self._usage_last_switch = 0.0
+        self._usage_tick(reschedule=False)
+
+    def _usage_tick(self, reschedule=True):
+        try:
+            self._usage_step()
+        finally:
+            if reschedule:
+                self.root.after(USAGE_TICK_MS, self._usage_tick)
+
+    def _usage_step(self):
+        if not self.usage_var.get():
+            self.usage_status.configure(text="Desligado", foreground=C["muted"])
+            return
+        want, idle = self.usage_wanted_threads()
+        if idle is None:
+            return  # o aviso já foi mostrado em _on_usage_changed
+        cur = getattr(self, "_cur_threads", None)
+        state = "em uso" if idle < USAGE_ACTIVE_IDLE_S else f"ocioso há {fmt_duration(idle)}"
+        running = self.xmrig_running()
+        label = lambda t: "todas as threads (auto)" if str(t) == "auto" else f"{t} threads"
+        mining = f" · minerando com {label(cur)}" if running and cur else ""
+        self.usage_status.configure(text=f"Agora: PC {state}{mining}", foreground=C["muted"])
+        if not running or self._restart or str(want) == str(cur):
+            return
+        if time.time() - self._usage_last_switch < USAGE_MIN_SWITCH_S:
+            return
+        self._usage_last_switch = time.time()
+        reason = ("PC em uso" if str(want) == self.usage_threads.get() else "PC ocioso") + f", {label(want)}"
+        # Sempre em segundo plano: uma janela de console nova pularia na frente de quem está usando o PC
+        self.restart_xmrig(reason, threads=want, background=True)
 
     # ------------------------------------------------------------------
     # Atualização do XMRig
