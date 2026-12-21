@@ -158,6 +158,8 @@ def fmt_xmr(v):
 def fmt_money(v, symbol="R$"):
     if v is None:
         return "--"
+    if v <= -0.01:
+        return "-" + fmt_money(-v, symbol)
     if 0 < abs(v) < 0.01:
         return f"< {symbol} 0,01"
     s = f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
@@ -427,6 +429,31 @@ def estimate_daily_xmr(hr, net, fee):
     return hr / (net["difficulty"] / 120) * (net["value"] / ATOMIC) * 720 * (1 - fee)
 
 
+def parse_num(text):
+    """Número digitado pelo usuário (aceita vírgula decimal). None se vazio ou inválido."""
+    try:
+        v = float(str(text).strip().replace("R$", "").replace(",", "."))
+    except ValueError:
+        return None
+    return v if v >= 0 else None
+
+
+def fmt_input(v):
+    """Valor para um campo de texto: vazio para None, vírgula decimal para números."""
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        return f"{v:g}".replace(".", ",")
+    return str(v)
+
+
+def energy_cost_day(watts, kwh_price):
+    """Custo em R$ por dia de um consumo extra contínuo de `watts`."""
+    if watts is None or kwh_price is None:
+        return None
+    return watts * 24 / 1000 * kwh_price
+
+
 def firewall_rule_exists_windows():
     r = run_quiet(["netsh", "advfirewall", "firewall", "show", "rule", f"name={FW_RULE_NAME}"])
     return r.returncode == 0
@@ -690,6 +717,13 @@ class XMRigConfigGUI:
 
     def check(self, card, r, text, var):
         ttk.Checkbutton(card, text=text, variable=var).grid(row=r, column=0, columnspan=3, sticky=tk.W, pady=2)
+
+    @staticmethod
+    def wrap_label(parent):
+        """Rótulo discreto que quebra linha na largura disponível (use com sticky=EW)."""
+        lbl = ttk.Label(parent, text="", style="Muted.TLabel", justify=tk.LEFT)
+        lbl.bind("<Configure>", lambda e: lbl.configure(wraplength=max(200, e.width - 4)))
+        return lbl
 
     @staticmethod
     def set_entry(entry, value):
@@ -1570,6 +1604,7 @@ class XMRigConfigGUI:
         f = self.earn_frame
         self._earn_last = 0.0
         self._earn_ctx = None
+        self._rig_pool_hr = None
         self._earn_busy = False
         self._earn_queue = queue.Queue()
 
@@ -1585,17 +1620,24 @@ class XMRigConfigGUI:
         self.earn_status = ttk.Label(top, text="", style="Muted.TLabel")
         self.earn_status.pack(side=tk.RIGHT)
 
+        # Saldo e progresso lado a lado (compacto: sobra altura para as tabelas de baixo)
         hero = ttk.Frame(f)
-        hero.pack(fill=tk.X, pady=(8, 0))
-        ttk.Label(hero, text="saldo pendente na pool", style="Muted.TLabel").pack()
-        self.earn_due = tk.Label(hero, text="-- XMR", font=font_mono(26, "bold"), bg=C["bg"], fg=C["accent"])
-        self.earn_due.pack()
-        self.earn_due_fiat = ttk.Label(hero, text="", style="Muted.TLabel")
-        self.earn_due_fiat.pack()
-        self.earn_progress = ttk.Progressbar(hero, style="Earn.Horizontal.TProgressbar", maximum=100, length=420)
-        self.earn_progress.pack(pady=(8, 2))
-        self.earn_progress_lbl = ttk.Label(hero, text="", style="Muted.TLabel")
-        self.earn_progress_lbl.pack()
+        hero.pack(fill=tk.X, pady=(10, 0))
+        left = ttk.Frame(hero)
+        left.pack(side=tk.LEFT)
+        ttk.Label(left, text="saldo pendente na pool", style="Muted.TLabel").pack(anchor=tk.W)
+        amount = ttk.Frame(left)
+        amount.pack(anchor=tk.W)
+        self.earn_due = tk.Label(amount, text="-- XMR", font=font_mono(20, "bold"), bg=C["bg"], fg=C["accent"])
+        self.earn_due.pack(side=tk.LEFT)
+        self.earn_due_fiat = ttk.Label(amount, text="", style="Muted.TLabel")
+        self.earn_due_fiat.pack(side=tk.LEFT, padx=(10, 0), pady=(8, 0))
+        right = ttk.Frame(hero)
+        right.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(32, 0))
+        self.earn_progress = ttk.Progressbar(right, style="Earn.Horizontal.TProgressbar", maximum=100)
+        self.earn_progress.pack(fill=tk.X, pady=(18, 2))
+        self.earn_progress_lbl = ttk.Label(right, text="", style="Muted.TLabel")
+        self.earn_progress_lbl.pack(anchor=tk.W)
 
         c = self.card(f, "Resumo")
         fields = [
@@ -1614,8 +1656,44 @@ class XMRigConfigGUI:
             self.earn_labels[key] = lbl
         for col in range(3):
             c.columnconfigure(col, weight=1, uniform="earn")
-        self.earn_note = ttk.Label(c, text="", style="Muted.TLabel", wraplength=860, justify=tk.LEFT)
-        self.earn_note.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(6, 0))
+        self.earn_note = self.wrap_label(c)
+        self.earn_note.grid(row=3, column=0, columnspan=3, sticky=tk.EW, pady=(6, 0))
+
+        # Energia: quanto a mineração deste PC custa na conta de luz e o que sobra
+        c = self.card(f, "Energia elétrica (este PC)")
+        en = self.settings.get("energy") or {}
+        inp = ttk.Frame(c)
+        inp.grid(row=0, column=0, columnspan=3, sticky=tk.W)
+        ttk.Label(inp, text="Preço do kWh  R$").pack(side=tk.LEFT)
+        self.kwh_price = ttk.Entry(inp, width=8, justify=tk.RIGHT)
+        self.kwh_price.insert(0, fmt_input(en.get("kwh_price")))
+        self.kwh_price.pack(side=tk.LEFT, padx=(6, 18))
+        ttk.Label(inp, text="Consumo extra ao minerar").pack(side=tk.LEFT)
+        self.mining_watts = ttk.Entry(inp, width=6, justify=tk.RIGHT)
+        self.mining_watts.insert(0, fmt_input(en.get("watts")))
+        self.mining_watts.pack(side=tk.LEFT, padx=(6, 4))
+        ttk.Label(inp, text="W").pack(side=tk.LEFT)
+        ttk.Label(inp, text="(minerando − parado; sem medidor de tomada, use o TDP do processador)",
+                  style="Muted.TLabel").pack(side=tk.LEFT, padx=(12, 0))
+        for e in (self.kwh_price, self.mining_watts):
+            e.bind("<KeyRelease>", self._on_energy_changed)
+
+        fields = [("cost_day", "Custo/dia"), ("net_day", "Lucro líquido/dia"), ("breakeven", "Empata com kWh até"),
+                  ("cost_month", "Custo/mês"), ("net_month", "Lucro líquido/mês"), ("kwh_month", "Consumo/mês")]
+        self.energy_labels = {}
+        for i, (key, title) in enumerate(fields):
+            r, col = divmod(i, 3)
+            cell = ttk.Frame(c)
+            cell.grid(row=r + 1, column=col, sticky=tk.W, padx=(0, 24), pady=(6 if r == 0 else 3, 3))
+            ttk.Label(cell, text=title, style="Muted.TLabel").pack(side=tk.LEFT)
+            lbl = ttk.Label(cell, text="--", style="Value.TLabel")
+            lbl.pack(side=tk.LEFT, padx=(8, 0))
+            self.energy_labels[key] = lbl
+        for col in range(3):
+            c.columnconfigure(col, weight=1, uniform="energy")
+        self.energy_note = self.wrap_label(c)
+        self.energy_note.grid(row=3, column=0, columnspan=3, sticky=tk.EW, pady=(4, 0))
+        self.root.after(0, self.update_energy)
 
         bottom = ttk.Frame(f)
         bottom.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
@@ -1642,6 +1720,58 @@ class XMRigConfigGUI:
         ttk.Label(f, text="Consulta a API pública da supportxmr com o endereço da sua carteira e a cotação "
                           "no CoinGecko. Nenhum outro dado é enviado.", style="Muted.TLabel").pack(anchor=tk.W, pady=(8, 0))
         self._earn_auto_tick()
+
+    def energy_inputs(self):
+        """(preço do kWh, watts deste PC) digitados; None no que estiver vazio ou inválido."""
+        return parse_num(self.kwh_price.get()), parse_num(self.mining_watts.get())
+
+    def _on_energy_changed(self, _event=None):
+        price, watts = self.energy_inputs()
+        self.settings["energy"] = {"kwh_price": price, "watts": watts}
+        self.save_settings()
+        self.update_energy()
+        if self._cl_results:
+            self.update_cluster(self._cl_results)
+
+    def update_energy(self):
+        L = self.energy_labels
+        price, watts = self.energy_inputs()
+        cost = energy_cost_day(watts, price)
+        L["cost_day"].configure(text=fmt_money(cost))
+        L["cost_month"].configure(text=fmt_money(cost * 30 if cost is not None else None))
+        L["kwh_month"].configure(text=f"{watts * 24 * 30 / 1000:.0f} kWh".replace(".", ",") if watts is not None else "--")
+
+        ctx = self._earn_ctx
+        brl = ctx.get("brl") if ctx else None
+        hr, src = (self.local_hr, "média do XMRig") if self.local_hr else (self._rig_pool_hr, "hashrate na pool")
+        daily = estimate_daily_xmr(hr, ctx["net"], ctx["fee"]) if ctx else None
+        revenue = daily * brl if daily and brl else None
+
+        for key in ("net_day", "net_month", "breakeven"):
+            L[key].configure(text="--", foreground=C["fg"])
+        if price is None or watts is None:
+            self.energy_note.configure(text="Informe o preço do kWh (está na conta de luz, com impostos) e o "
+                                            "consumo extra para ver o lucro real.")
+            return
+        if revenue is None:
+            why = ("abra esta aba com internet para buscar a cotação e a rede" if not ctx else
+                   "sem hashrate deste PC: inicie o XMRig ou aguarde a pool registrar shares deste Rig ID")
+            self.energy_note.configure(text=f"Lucro líquido indisponível: {why}.")
+            return
+        net = revenue - cost
+        color = C["ok"] if net >= 0 else C["err"]
+        L["net_day"].configure(text=fmt_money(net), foreground=color)
+        L["net_month"].configure(text=fmt_money(net * 30), foreground=color)
+        kwh_day = watts * 24 / 1000
+        if kwh_day:
+            L["breakeven"].configure(text=fmt_money(revenue / kwh_day))
+        if net >= 0:
+            verdict = "✔ A mineração paga a energia."
+        else:
+            times = f"{cost / revenue:.1f}".replace(".", ",")
+            verdict = f"⚠ Prejuízo: a energia custa {times}× o que este PC minera."
+        self.energy_note.configure(
+            text=f"{verdict} Receita ~{fmt_money(revenue)}/dia com {fmt_hashrate(hr)} ({src}).")
 
     def _earn_auto_tick(self):
         if (self.earn_auto.get() and self.notebook.select() == str(self.earn_frame)
@@ -1727,8 +1857,7 @@ class XMRigConfigGUI:
             self.earn_progress["value"] = pct
             pct_txt = f"{pct:.2f}%" if pct >= 0.01 else f"{pct:.6f}%".rstrip("0")
             self.earn_progress_lbl.configure(
-                text=f"{pct_txt} do pagamento mínimo ({fmt_xmr(threshold)} XMR). "
-                     "O limite é configurável no painel da pool.")
+                text=f"{pct_txt} do pagamento mínimo de {fmt_xmr(threshold)} XMR (ajustável no painel da pool)")
         L = self.earn_labels
         L["paid"].configure(text=f"{fmt_xmr(paid)} XMR")
         L["txns"].configure(text=str(st.get("txnCount", 0)))
@@ -1753,11 +1882,17 @@ class XMRigConfigGUI:
                 " ⚠ O hashrate visto pela pool é impreciso: com o XMRig rodando, a estimativa usa a média real dele.")
             self.earn_note.configure(text=(
                 f"Estimativa com {fmt_hashrate(hr)} ({src}). Na PPLNS o ganho real varia com a sorte da pool "
-                "e a cotação; não desconta energia elétrica." + hint))
+                "e a cotação; a conta de luz está no card Energia." + hint))
         else:
             for k in ("daily", "monthly", "eta"):
                 L[k].configure(text="--")
             self.earn_note.configure(text="Sem hashrate para estimar: inicie o XMRig ou aguarde a pool registrar shares.")
+
+        # Hashrate deste PC visto pela pool (pelo Rig ID): reserva para o card Energia
+        rig = self.rig_id.get().strip()
+        wk = (d.get("workers") or {}).get(rig) if rig else None
+        self._rig_pool_hr = wk.get("hash") if isinstance(wk, dict) else None
+        self.update_energy()
 
         self.earn_workers.delete(*self.earn_workers.get_children())
         workers = d.get("workers") or {}
@@ -1792,6 +1927,7 @@ class XMRigConfigGUI:
         self._cl_busy = False
         self._cl_last = 0.0
         self._cl_targets = {}
+        self._cl_results = {}
 
         # --- Este PC: deixar a API acessível para os outros ---
         c = self.card(f, "Este PC")
@@ -1845,6 +1981,8 @@ class XMRigConfigGUI:
         self.cl_total.pack()
         self.cl_total_lbl = ttk.Label(hero, text="hashrate total do cluster", style="Muted.TLabel")
         self.cl_total_lbl.pack()
+        self.cl_energy_lbl = ttk.Label(hero, text="", style="Value.TLabel")
+        self.cl_energy_lbl.pack()
 
         card = ttk.LabelFrame(f, text="  Computadores  ", padding=8)
         card.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
@@ -2025,13 +2163,16 @@ class XMRigConfigGUI:
 
     def cluster_targets(self):
         port, token = self._local_api()
-        out = [{"key": "local", "name": "Este PC", "host": "127.0.0.1", "port": port, "token": token}]
+        my_watts = self.energy_inputs()[1]
+        out = [{"key": "local", "name": "Este PC", "host": "127.0.0.1", "port": port, "token": token,
+                "watts": my_watts}]
         if not self.api_enabled_var.get():
             out[0]["disabled"] = True
         for n in self.cluster_nodes:
             p = int(n.get("port") or port)
             out.append({"key": f"{n['host']}:{p}", "name": n.get("name") or n["host"], "host": n["host"],
-                        "port": p, "token": n.get("token") or token})
+                        "port": p, "token": n.get("token") or token,
+                        "watts": parse_num(n["watts"]) if n.get("watts") not in (None, "") else my_watts})
         return out
 
     def _selected_target(self):
@@ -2076,12 +2217,14 @@ class XMRigConfigGUI:
         def done(status, res):
             self._cl_busy = False
             if status == "ok":
+                self._cl_results = res
                 self.update_cluster(res)
         self.run_bg(work, done)
 
     def update_cluster(self, res):
         total = total15 = 0.0
-        online = 0
+        online = mining = 0
+        watts, watts_known = 0.0, True
         for key, t in self._cl_targets.items():
             if not self.cl_tree.exists(key):
                 continue
@@ -2106,6 +2249,11 @@ class XMRigConfigGUI:
             if not paused:
                 total += hr[0] or 0.0
                 total15 += hr[2] or hr[1] or hr[0] or 0.0
+                mining += 1
+                if t.get("watts") is None:
+                    watts_known = False
+                else:
+                    watts += t["watts"]
 
         n = len(self._cl_targets)
         self.cl_total.configure(text=fmt_hashrate(total) if online else "-- H/s")
@@ -2119,6 +2267,25 @@ class XMRigConfigGUI:
         elif total15:
             label += " · abra a aba Ganhos uma vez para ver a estimativa"
         self.cl_total_lbl.configure(text=label)
+
+        # Energia: soma o consumo extra dos PCs que estão minerando agora
+        price = self.energy_inputs()[0]
+        brl = ctx.get("brl") if ctx else None
+        if not mining:
+            self.cl_energy_lbl.configure(text="", foreground=C["fg"])
+        elif price is None or not watts_known:
+            self.cl_energy_lbl.configure(
+                text="Informe o preço do kWh e os watts (aba Ganhos e, por PC, em Editar) para ver o lucro líquido",
+                foreground=C["muted"])
+        else:
+            cost = energy_cost_day(watts, price)
+            text = f"Energia: {watts:.0f} W · {fmt_money(cost)}/dia"
+            color = C["fg"]
+            if daily and brl:
+                net = daily * brl - cost
+                text += f" · lucro líquido {fmt_money(net)}/dia ({fmt_money(net * 30)}/mês)"
+                color = C["ok"] if net >= 0 else C["err"]
+            self.cl_energy_lbl.configure(text=text, foreground=color)
         self.cl_status.configure(text=f"● Atualizado às {time.strftime('%H:%M:%S')}", foreground=C["ok"])
 
     def discover_tailscale(self):
@@ -2185,11 +2352,13 @@ class XMRigConfigGUI:
         spec = [("name", "Nome", node.get("name", "") if node else "", ""),
                 ("host", "Endereço", node.get("host", "") if node else "", "IP ou nome do Tailscale (100.x.y.z)"),
                 ("port", "Porta", node.get("port", port) if node else port, ""),
-                ("token", "Token", node.get("token", "") if node else "", "vazio = o mesmo deste PC")]
+                ("token", "Token", node.get("token", "") if node else "", "vazio = o mesmo deste PC"),
+                ("watts", "Consumo extra (W)", node.get("watts", "") if node else "",
+                 "vazio = o mesmo deste PC (aba Ganhos)")]
         for r, (key, label, value, hint) in enumerate(spec):
             ttk.Label(body, text=label).grid(row=r, column=0, sticky=tk.W, pady=4, padx=(0, 12))
             e = ttk.Entry(body, width=30, show="•" if key == "token" else "")
-            e.insert(0, str(value))
+            e.insert(0, fmt_input(value))
             e.grid(row=r, column=1, sticky=tk.W, pady=4)
             if hint:
                 ttk.Label(body, text=hint, style="Muted.TLabel").grid(row=r, column=2, sticky=tk.W, padx=(10, 0))
@@ -2205,7 +2374,12 @@ class XMRigConfigGUI:
             except ValueError as e:
                 messagebox.showerror("Computador", str(e), parent=dlg)
                 return
-            new = {"name": fields["name"].get().strip() or host, "host": host, "port": p,
+            w_text = fields["watts"].get().strip()
+            w = parse_num(w_text)
+            if w_text and w is None:
+                messagebox.showerror("Computador", "Consumo extra: informe um número de watts.", parent=dlg)
+                return
+            new = {"name": fields["name"].get().strip() or host, "host": host, "port": p, "watts": w,
                    "token": fields["token"].get().strip()}
             if any(n is not node and n["host"] == host and int(n.get("port") or port) == p
                    for n in self.cluster_nodes):
