@@ -64,6 +64,12 @@ SCHEDULE_TICK_MS = 15000
 TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 WEEKDAYS = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]  # datetime.weekday(): 0 = segunda
 
+# Vigia e alertas
+WATCH_MAX_RESTARTS = 5          # reinícios automáticos permitidos por hora
+WATCH_MIN_UPTIME_S = 120        # não julga o hashrate nos primeiros minutos (preparo do RandomX)
+CRASH_RESTART_DELAY_MS = 10000
+PAY_CHECK_S = 600               # consulta de pagamentos em segundo plano
+
 # Cluster: monitorar outros PCs pela API HTTP do XMRig (via Tailscale ou rede local)
 CLUSTER_REFRESH_S = 5
 TAILSCALE_CIDR = "100.64.0.0/10"       # faixa de IPs que o Tailscale distribui
@@ -498,6 +504,10 @@ class XMRigConfigGUI:
         self.api_online = False
         self.local_hr = None
         self.settings = self.load_settings()
+        self._jobs = queue.Queue()       # resultados de threads, aplicados na thread do Tk
+        self._restart = None             # reinício pedido: {"threads", "background", "reason"}
+        self._restart_times = deque()    # horários dos reinícios automáticos (limite por hora)
+        self._hr_zero_since = None
 
         self.root.title("XMRig Control")
         scale = self.root.winfo_fpixels("1i") / 96.0
@@ -525,6 +535,7 @@ class XMRigConfigGUI:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Unmap>", self._on_unmap)
         self.setup_tray()
+        self._jobs_poll()
         self._watch_process()
         if self.api_enabled_var.get():
             self.root.after(500, self.start_monitor)
@@ -958,6 +969,10 @@ class XMRigConfigGUI:
             self.settings["minimize_to_tray"] = bool(self.minimize_to_tray_var.get())
             self.settings["close_to_tray"] = bool(self.close_to_tray_var.get())
             self.settings["autostart_mine"] = bool(self.autostart_mine_var.get())
+        if hasattr(self, "wd_crash_var"):
+            self.settings["watchdog"] = {
+                "crash": bool(self.wd_crash_var.get()), "zero": bool(self.wd_zero_var.get()),
+                "zero_min": int(self.wd_zero_min.get() or 5), "pay_alert": bool(self.wd_pay_var.get())}
         if hasattr(self, "cluster_nodes"):
             self.settings["cluster"] = {"expose": self.expose_mode(), "nodes": self.cluster_nodes}
         try:
@@ -1187,13 +1202,15 @@ class XMRigConfigGUI:
     def xmrig_running(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def run_xmrig(self, auto=False):
+    def run_xmrig(self, auto=False, threads=None, background=None, restart=False):
         """Inicia o XMRig. auto=True (agendamento/início com o sistema): sem perguntas,
-        sempre em segundo plano e usando o config já salvo. Retorna True se iniciou."""
+        sempre em segundo plano e usando o config já salvo. Retorna True se iniciou.
+        threads/background substituem as escolhas da tela; restart=True ignora a API
+        ainda marcada como online pelo XMRig que acabou de fechar."""
         if self.xmrig_running():
             self.set_status("O XMRig já está rodando", "warn")
             return False
-        if self.api_online:
+        if self.api_online and not restart:
             if not auto:
                 messagebox.showinfo("XMRig", "Já existe um XMRig rodando (aberto fora deste programa).")
             return False
@@ -1230,7 +1247,10 @@ class XMRigConfigGUI:
                 return False
 
         args = [exe, "-c", self.config_path]
-        threads = self.force_threads_var.get()
+        if threads is None:
+            threads = self.force_threads_var.get()
+        threads = str(threads)
+        self._cur_threads = threads
         if threads.isdigit():
             # Neste CPU o XMRig ignora listas de threads do config acima de 2; só o --threads vale
             args.append(f"--threads={threads}")
@@ -1238,7 +1258,8 @@ class XMRigConfigGUI:
             self.save_settings()
 
         # Inícios automáticos são sempre sem janela (o app pode estar só na bandeja)
-        background = True if auto else self.run_background()
+        if background is None:
+            background = True if auto else self.run_background()
         self.proc_background = background
         try:
             if not background:
@@ -1303,11 +1324,22 @@ class XMRigConfigGUI:
         if self.proc is not None:
             code = self.proc.poll()
             if code is not None:
+                was_background = self.proc_background
                 self.proc = None
+                restart, self._restart = self._restart, None
+                if restart:
+                    self._stopping = False
+                    if self.run_xmrig(auto=True, threads=restart["threads"],
+                                      background=restart["background"], restart=True):
+                        self.set_status(f"XMRig reiniciado: {restart['reason']}", "ok")
+                    self._refresh_buttons()
+                    self.root.after(1000, self._watch_process)
+                    return
                 if getattr(self, "_stopping", False):
                     self.set_status("XMRig parado", "info")
                 else:
                     self.set_status(f"XMRig encerrou (código {code})", "warn" if code else "info")
+                    self._on_crash(code, was_background)
                 self._stopping = False
                 if not self.api_online:
                     self.set_header_state("● Parado", C["muted"])
@@ -1527,6 +1559,32 @@ class XMRigConfigGUI:
         self.sched_status = ttk.Label(bar, text="", style="Muted.TLabel")
         self.sched_status.pack(side=tk.LEFT, padx=(14, 0))
 
+        c = self.card(f, "Vigia e alertas")
+        wd = st.get("watchdog") or {}
+        self.wd_crash_var = tk.BooleanVar(value=bool(wd.get("crash", True)))
+        self.wd_zero_var = tk.BooleanVar(value=bool(wd.get("zero", True)))
+        self.wd_pay_var = tk.BooleanVar(value=bool(wd.get("pay_alert", True)))
+        ttk.Checkbutton(c, text=f"Reiniciar o XMRig se ele fechar sozinho (só em segundo plano; "
+                                f"no máximo {WATCH_MAX_RESTARTS} vezes por hora)",
+                        variable=self.wd_crash_var, command=self.save_settings).grid(
+            row=0, column=0, columnspan=3, sticky=tk.W, pady=2)
+        zero = ttk.Frame(c)
+        zero.grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=2)
+        ttk.Checkbutton(zero, text="Reiniciar se o hashrate ficar zerado por", variable=self.wd_zero_var,
+                        command=self.save_settings).pack(side=tk.LEFT)
+        self.wd_zero_min = ttk.Combobox(zero, values=["3", "5", "10", "15", "30"], width=4, state="readonly")
+        self.wd_zero_min.set(str(wd.get("zero_min", 5)))
+        self.wd_zero_min.bind("<<ComboboxSelected>>", lambda e: self.save_settings())
+        self.wd_zero_min.pack(side=tk.LEFT, padx=6)
+        ttk.Label(zero, text="min (usa a API; sem efeito com o XMRig pausado)", style="Muted.TLabel").pack(side=tk.LEFT)
+        ttk.Checkbutton(c, text=f"Avisar quando a pool fizer um pagamento (consulta a supportxmr a cada "
+                                f"{PAY_CHECK_S // 60} min)",
+                        variable=self.wd_pay_var, command=self.save_settings).grid(
+            row=2, column=0, columnspan=3, sticky=tk.W, pady=2)
+        self.wd_status = ttk.Label(c, text="Nenhum evento da vigia até agora", style="Muted.TLabel")
+        self.wd_status.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(4, 0))
+        self.root.after(30000, self._pay_tick)
+
         ttk.Label(f, text="O agendamento e o início automático só funcionam com o XMRig Control aberto "
                           "(pode ficar só na bandeja). Mineração iniciada por eles roda em segundo plano, "
                           "sem janela e sem o MSR mod.", style="Muted.TLabel", wraplength=900,
@@ -1596,6 +1654,98 @@ class XMRigConfigGUI:
                    WEEKDAYS[when.weekday()].lower())
             text = f"Próxima ação: {'iniciar' if mine else 'parar'} {day} às {when:%H:%M}"
         self.sched_status.configure(text=text)
+
+    # ------------------------------------------------------------------
+    # Vigia: reinício automático e alertas
+    # ------------------------------------------------------------------
+    def notify(self, msg, kind="warn"):
+        """Evento da vigia: barra de status, card da Automação e notificação da bandeja."""
+        self.set_status(msg, kind)
+        self.wd_status.configure(text=f"{time.strftime('%d/%m %H:%M')} — {msg}",
+                                 foreground={"ok": C["ok"], "err": C["err"]}.get(kind, C["warn"]))
+        self.tray_notify("XMRig Control", msg)
+
+    def _restart_allowed(self):
+        """Limita os reinícios automáticos para não entrar em loop se algo estiver quebrado."""
+        now = time.time()
+        while self._restart_times and now - self._restart_times[0] > 3600:
+            self._restart_times.popleft()
+        if len(self._restart_times) >= WATCH_MAX_RESTARTS:
+            return False
+        self._restart_times.append(now)
+        return True
+
+    def restart_xmrig(self, reason, threads=None):
+        """Para o XMRig iniciado por este app e inicia de novo (mesmo modo de janela)."""
+        if not self.xmrig_running():
+            return False
+        self._restart = {"threads": threads, "background": self.proc_background, "reason": reason}
+        self._stopping = True
+        self.proc.terminate()
+        return True
+
+    def _on_crash(self, code, was_background):
+        if not (self.wd_crash_var.get() and was_background):
+            return  # no console, fechar a janela é o jeito normal de parar
+        if schedule_active(self.settings.get("schedule"), datetime.datetime.now()) is False:
+            return  # fora do horário agendado: não volta a minerar
+        if not self._restart_allowed():
+            self.notify(f"O XMRig caiu {WATCH_MAX_RESTARTS} vezes em 1 hora; a vigia parou de reiniciar. "
+                        "Veja a aba Log.", "err")
+            return
+        self.notify(f"O XMRig fechou sozinho (código {code}); reiniciando em "
+                    f"{CRASH_RESTART_DELAY_MS // 1000}s")
+
+        def again():
+            if not self.xmrig_running() and not self.api_online:
+                self.run_xmrig(auto=True)
+        self.root.after(CRASH_RESTART_DELAY_MS, again)
+
+    def _check_zero_hashrate(self, hr, paused, uptime):
+        if paused or hr or uptime < WATCH_MIN_UPTIME_S or self._restart:
+            self._hr_zero_since = None
+            return
+        now = time.time()
+        if self._hr_zero_since is None:
+            self._hr_zero_since = now
+            return
+        minutes = int(self.wd_zero_min.get() or 5)
+        if not self.wd_zero_var.get() or now - self._hr_zero_since < minutes * 60:
+            return
+        self._hr_zero_since = None
+        if not self.xmrig_running():
+            self.notify(f"Hashrate zerado há {minutes} min (XMRig aberto fora deste app: reinicie-o)")
+        elif not self._restart_allowed():
+            self.notify(f"Hashrate zerado há {minutes} min, mas o limite de reinícios por hora foi atingido", "err")
+        else:
+            self.notify(f"Hashrate zerado há {minutes} min; reiniciando o XMRig")
+            self.restart_xmrig(f"hashrate zerado há {minutes} min", threads=getattr(self, "_cur_threads", None))
+
+    def _pay_tick(self):
+        """Em segundo plano: consulta o total pago na supportxmr para avisar de pagamentos."""
+        wallet = self.wallet_addr.get().strip()
+        if (self.wd_pay_var.get() and MONERO_ADDR_RE.match(wallet)
+                and "supportxmr" in self.pool_url.get().lower()
+                and time.time() - self._earn_last > PAY_CHECK_S / 2):  # a aba Ganhos já consultou há pouco
+            url = f"{POOL_API}/miner/{urllib.parse.quote(wallet, safe='')}/stats"
+            headers = {"Accept": "application/json", "User-Agent": HTTP_UA}
+            self.run_bg(lambda: self._get_json(url, headers, timeout=15),
+                        lambda status, st: status == "ok" and self._check_payment(st))
+        self.root.after(PAY_CHECK_S * 1000, self._pay_tick)
+
+    def _check_payment(self, st):
+        if not isinstance(st, dict) or st.get("amtPaid") is None:
+            return
+        paid = int(st.get("amtPaid") or 0)
+        last = self.settings.get("last_paid")
+        self.settings["last_paid"] = paid
+        if last is None or paid == last:
+            if last is None:
+                self.save_settings()  # primeira consulta: só registra o total atual
+            return
+        self.save_settings()
+        if paid > last and self.wd_pay_var.get():
+            self.notify(f"💰 Pagamento recebido: {fmt_xmr((paid - last) / ATOMIC)} XMR", "ok")
 
     # ------------------------------------------------------------------
     # Ganhos: saldo, pagamentos e estimativas pela API pública da supportxmr
@@ -1860,6 +2010,7 @@ class XMRigConfigGUI:
                 text=f"{pct_txt} do pagamento mínimo de {fmt_xmr(threshold)} XMR (ajustável no painel da pool)")
         L = self.earn_labels
         L["paid"].configure(text=f"{fmt_xmr(paid)} XMR")
+        self._check_payment(st)
         L["txns"].configure(text=str(st.get("txnCount", 0)))
         L["price"].configure(text=fmt_money(brl) if brl else "--")
         L["pool_hr"].configure(text=fmt_hashrate(st.get("hash")))
@@ -1923,7 +2074,6 @@ class XMRigConfigGUI:
         f = self.cluster_frame
         cl = self.settings.get("cluster") or {}
         self.cluster_nodes = [dict(n) for n in cl.get("nodes", []) if isinstance(n, dict) and n.get("host")]
-        self._jobs = queue.Queue()
         self._cl_busy = False
         self._cl_last = 0.0
         self._cl_targets = {}
@@ -2009,7 +2159,6 @@ class XMRigConfigGUI:
                         variable=self.cl_auto).pack(anchor=tk.W, pady=(6, 0))
 
         self._update_expose_ui()
-        self._jobs_poll()
         self._cluster_auto_tick()
         self.root.after(800, self.check_tailscale)
         if IS_WINDOWS:
@@ -2744,6 +2893,7 @@ class XMRigConfigGUI:
                                           foreground=C["ok"])
             self.set_header_state("● Minerando", C["ok"])
 
+        self._check_zero_hashrate(total[0], bool(summary.get("paused")), summary.get("uptime") or 0)
         self.hr_samples.append(total[0] or 0.0)
         self.draw_chart()
 

@@ -23,6 +23,7 @@ Funciona no **Windows x64** e no **Linux x86_64**.
   - **Bandeja do sistema:** minimizar (e, se quiser, fechar) manda o app para perto do relógio. O ícone fica verde minerando, amarelo pausado e cinza parado, e o menu dele tem Abrir, Iniciar/Parar e Sair. Exige `pystray` e `Pillow` (`python -m pip install -r requirements.txt`), que os instaladores já tentam instalar.
   - **Iniciar com o sistema:** abre o XMRig Control direto na bandeja ao entrar no Windows (registro `HKCU\...\Run`, sem precisar de administrador) ou no Linux (`~/.config/autostart`). Opcionalmente, já começa a minerar.
   - **Agendamento:** escolha o horário de começar e de parar e os dias da semana. Horários que passam da meia-noite (ex.: 22:00 → 07:00) funcionam. O app inicia e para o XMRig sozinho, em segundo plano.
+  - **Vigia e alertas:** reinicia o XMRig se ele fechar sozinho (só quando roda em segundo plano, já que fechar a janela do console é o jeito normal de parar) ou se o hashrate ficar zerado por alguns minutos. São no máximo 5 reinícios por hora, e nada é reiniciado fora do horário agendado. Também avisa na bandeja quando a supportxmr faz um pagamento, consultando a pool a cada 10 min.
   - Tudo isso depende do XMRig Control aberto (pode ficar só na bandeja). Abrir o app de novo só traz a janela existente para a frente.
 - **Portátil**: ao copiar a pasta para outro PC, o GUI detecta a troca e ajusta as threads (`auto`) e o Rig ID (nome do PC).
 - **Instaladores** para Windows e Linux: baixam o release oficial do GitHub e só instalam se o SHA256 conferir.
