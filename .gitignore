@@ -3,6 +3,8 @@
 /config.json
 # xmrig_control.json: nome do PC, modelo do CPU e threads escolhidas
 /xmrig_control.json
+# xmrig_history.csv: hashrate e shares deste PC, minuto a minuto
+/xmrig_history.csv
 /monero.hash.txt
 # Atalhos têm caminhos absolutos deste PC (recrie com "Criar atalhos.bat")
 *.lnk

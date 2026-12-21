@@ -46,6 +46,12 @@ LOG_FILE = os.path.join(BASE_DIR, "xmrig.log")  # Linux: saída do XMRig iniciad
 SETTINGS_FILE = os.path.join(BASE_DIR, "xmrig_control.json")  # preferências do GUI (fora do config do XMRig)
 DEFAULT_API_PORT = 18088
 CHART_SAMPLES = 150  # pontos no gráfico (150 x 2s = 5 min)
+HISTORY_FILE = os.path.join(BASE_DIR, "xmrig_history.csv")  # hashrate e shares, 1 linha por minuto
+HISTORY_SAMPLE_S = 60
+HISTORY_KEEP_DAYS = 8
+HISTORY_HEADER = "timestamp,hashrate,shares_aceitas,shares_total,pausado\n"
+# Período do gráfico: (segundos mostrados, tamanho de cada ponto em segundos); None = ao vivo
+CHART_RANGES = {"5 min (ao vivo)": None, "24 horas": (86400, 300), "7 dias": (7 * 86400, 1800)}
 
 # Aba Ganhos: API pública da supportxmr (nodejs-pool) e cotação via CoinGecko
 POOL_API = "https://supportxmr.com/api"
@@ -507,6 +513,8 @@ class XMRigConfigGUI:
         self._jobs = queue.Queue()       # resultados de threads, aplicados na thread do Tk
         self._restart = None             # reinício pedido: {"threads", "background", "reason"}
         self._restart_times = deque()    # horários dos reinícios automáticos (limite por hora)
+        self.history = self.load_history()
+        self._hist_last = 0.0
         self._hr_zero_since = None
 
         self.root.title("XMRig Control")
@@ -2726,6 +2734,14 @@ class XMRigConfigGUI:
         bottom.rowconfigure(0, weight=1)
 
         chart_card = ttk.LabelFrame(bottom, text="  Histórico  ", padding=8)
+        chart_bar = ttk.Frame(chart_card)
+        chart_bar.pack(fill=tk.X, pady=(0, 6))
+        self.chart_range = ttk.Combobox(chart_bar, values=list(CHART_RANGES), width=15, state="readonly")
+        self.chart_range.set(next(iter(CHART_RANGES)))
+        self.chart_range.bind("<<ComboboxSelected>>", lambda e: self.draw_chart())
+        self.chart_range.pack(side=tk.LEFT)
+        self.chart_info = ttk.Label(chart_bar, text="", style="Muted.TLabel")
+        self.chart_info.pack(side=tk.LEFT, padx=(10, 0))
         chart_card.grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 8))
         self.chart = tk.Canvas(chart_card, height=170, bg=C["surface"], highlightthickness=0)
         self.chart.pack(fill=tk.BOTH, expand=True)
@@ -2894,6 +2910,7 @@ class XMRigConfigGUI:
             self.set_header_state("● Minerando", C["ok"])
 
         self._check_zero_hashrate(total[0], bool(summary.get("paused")), summary.get("uptime") or 0)
+        self.record_history(total[1] or total[0], results, bool(summary.get("paused")))
         self.hr_samples.append(total[0] or 0.0)
         self.draw_chart()
 
@@ -2910,46 +2927,154 @@ class XMRigConfigGUI:
                 ))
         self._refresh_buttons()
 
+    # ------------------------------------------------------------------
+    # Histórico (xmrig_history.csv): uma amostra por minuto, guardada por 8 dias
+    # ------------------------------------------------------------------
+    @staticmethod
+    def load_history():
+        rows, dropped = deque(), 0
+        cutoff = time.time() - HISTORY_KEEP_DAYS * 86400
+        try:
+            with open(HISTORY_FILE, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        ts, hr, good, tot, paused = line.strip().split(",")[:5]
+                        row = (float(ts), float(hr), int(good), int(tot), paused == "1")
+                    except ValueError:
+                        dropped += 1  # cabeçalho ou linha corrompida
+                        continue
+                    if row[0] >= cutoff:
+                        rows.append(row)
+                    else:
+                        dropped += 1
+        except OSError:
+            return rows
+        if dropped > 1:  # reescreve sem as linhas antigas
+            try:
+                with open(HISTORY_FILE, "w", encoding="utf-8") as fh:
+                    fh.write(HISTORY_HEADER)
+                    fh.writelines(f"{r[0]:.0f},{r[1]:.1f},{r[2]},{r[3]},{int(r[4])}\n" for r in rows)
+            except OSError:
+                pass
+        return rows
+
+    def record_history(self, hr, results, paused):
+        now = time.time()
+        if now - self._hist_last < HISTORY_SAMPLE_S:
+            return
+        self._hist_last = now
+        row = (now, float(hr or 0.0), int(results.get("shares_good", 0)), int(results.get("shares_total", 0)), paused)
+        self.history.append(row)
+        cutoff = now - HISTORY_KEEP_DAYS * 86400
+        while self.history and self.history[0][0] < cutoff:
+            self.history.popleft()
+        try:
+            new = not os.path.exists(HISTORY_FILE)
+            with open(HISTORY_FILE, "a", encoding="utf-8") as fh:
+                if new:
+                    fh.write(HISTORY_HEADER)
+                fh.write(f"{row[0]:.0f},{row[1]:.1f},{row[2]},{row[3]},{int(row[4])}\n")
+        except OSError:
+            pass
+
+    def history_series(self, span, bucket):
+        """Médias por intervalo (None onde não houve amostra) e um resumo do período."""
+        now = time.time()
+        start = now - span
+        n = int(span // bucket)
+        sums, counts = [0.0] * n, [0] * n
+        good = bad = mining_s = 0
+        prev = None
+        for ts, hr, g_, t_, paused in self.history:
+            if ts < start:
+                prev = (g_, t_)
+                continue
+            i = min(n - 1, int((ts - start) // bucket))
+            sums[i] += hr
+            counts[i] += 1
+            if hr > 0 and not paused:
+                mining_s += HISTORY_SAMPLE_S
+            # Shares: soma os aumentos; contador menor que o anterior = o XMRig reiniciou
+            if prev is not None:
+                dg, dt = g_ - prev[0], t_ - prev[1]
+                if dg < 0 or dt < 0:
+                    dg, dt = g_, t_
+                good += dg
+                bad += max(0, dt - dg)
+            prev = (g_, t_)
+        series = [sums[i] / counts[i] if counts[i] else None for i in range(n)]
+        vals = [v for v in series if v is not None]
+        info = {"avg": sum(vals) / len(vals) if vals else None, "good": good, "bad": bad, "mining_s": mining_s}
+        return series, info
+
     def draw_chart(self):
         c = self.chart
         c.delete("all")
         w, h = c.winfo_width(), c.winfo_height()
         if w < 50 or h < 50:
             return
+        rng = CHART_RANGES.get(self.chart_range.get())
+        if rng is None:  # ao vivo: as últimas amostras do Monitor, alinhadas à direita
+            samples = list(self.hr_samples)
+            series = [None] * (CHART_SAMPLES - len(samples)) + samples
+            try:
+                interval = float(self.poll_interval_var.get())
+            except ValueError:
+                interval = 2.0
+            span = int(interval * (CHART_SAMPLES - 1))
+            left = f"-{span // 60} min" if span >= 60 else f"-{span}s"
+            empty = "Aguardando dados do XMRig…"
+            self.chart_info.configure(text="")
+        else:
+            span, bucket = rng
+            series, info = self.history_series(span, bucket)
+            left = "-24 h" if span <= 86400 else "-7 dias"
+            empty = "Sem histórico neste período: ele é gravado enquanto o Monitor está ligado"
+            if info["avg"] is not None:
+                rej = f" ({info['bad']} rejeitadas)" if info["bad"] else ""
+                self.chart_info.configure(text=f"média {fmt_hashrate(info['avg'])} · {info['good']} shares{rej} · "
+                                               f"minerando {fmt_duration(info['mining_s'])}")
+            else:
+                self.chart_info.configure(text="")
+
         pad_l, pad_r, pad_t, pad_b = 72, 12, 12, 22
         pw, ph = w - pad_l - pad_r, h - pad_t - pad_b
-        samples = list(self.hr_samples)
-        top = max(samples) * 1.15 if samples and max(samples) > 0 else 1.0
+        vals = [v for v in series if v is not None]
+        top = max(vals) * 1.15 if vals and max(vals) > 0 else 1.0
 
         for i in range(5):
             y = pad_t + ph * i / 4
             c.create_line(pad_l, y, w - pad_r, y, fill=C["border"], dash=(2, 4) if i < 4 else None)
-            if samples:
+            if vals:
                 c.create_text(pad_l - 6, y, text=fmt_hashrate(top * (4 - i) / 4), anchor=tk.E,
                               fill=C["muted"], font=font_mono(8))
-
-        if not samples:
-            c.create_text(w / 2, h / 2, text="Aguardando dados do XMRig…", fill=C["muted"], font=font_ui(10))
+        c.create_text(pad_l, h - 4, text=left, anchor=tk.SW, fill=C["muted"], font=font_mono(8))
+        c.create_text(w - pad_r, h - 4, text="agora", anchor=tk.SE, fill=C["muted"], font=font_mono(8))
+        if not vals:
+            c.create_text(w / 2, h / 2, text=empty, fill=C["muted"], font=font_ui(10))
             return
 
-        step = pw / max(CHART_SAMPLES - 1, 1)
-        x0 = pad_l + pw - step * (len(samples) - 1)
-        pts = []
-        for i, v in enumerate(samples):
-            pts += [x0 + step * i, pad_t + ph - (v / top) * ph]
-        if len(pts) >= 4:
-            c.create_polygon([pts[0], pad_t + ph] + pts + [pts[-2], pad_t + ph], fill=C["accent_fill"], outline="")
-            c.create_line(pts, fill=C["accent"], width=2, smooth=True)
-        c.create_oval(pts[-2] - 4, pts[-1] - 4, pts[-2] + 4, pts[-1] + 4, fill=C["accent"], outline=C["surface"])
-
-        try:
-            interval = float(self.poll_interval_var.get())
-        except ValueError:
-            interval = 2.0
-        span = int(interval * (CHART_SAMPLES - 1))
-        c.create_text(pad_l, h - 4, text=f"-{span // 60} min" if span >= 60 else f"-{span}s",
-                      anchor=tk.SW, fill=C["muted"], font=font_mono(8))
-        c.create_text(w - pad_r, h - 4, text="agora", anchor=tk.SE, fill=C["muted"], font=font_mono(8))
+        # Trechos contínuos: intervalo sem amostra vira um buraco no gráfico
+        step = pw / max(len(series) - 1, 1)
+        segments, cur = [], []
+        for i, v in enumerate(series):
+            if v is None:
+                if cur:
+                    segments.append(cur)
+                cur = []
+            else:
+                cur += [pad_l + step * i, pad_t + ph - (v / top) * ph]
+        if cur:
+            segments.append(cur)
+        for pts in segments:
+            if len(pts) >= 4:
+                c.create_polygon([pts[0], pad_t + ph] + pts + [pts[-2], pad_t + ph], fill=C["accent_fill"], outline="")
+                c.create_line(pts, fill=C["accent"], width=2, smooth=rng is None)
+            else:
+                c.create_oval(pts[0] - 2, pts[1] - 2, pts[0] + 2, pts[1] + 2, fill=C["accent"], outline="")
+        last = segments[-1]
+        if rng is None:
+            c.create_oval(last[-2] - 4, last[-1] - 4, last[-2] + 4, last[-1] + 4, fill=C["accent"], outline=C["surface"])
 
 
 def single_instance():
